@@ -1,2 +1,5 @@
 /target
-.serena/
+node_modules/
+tools/protocol-gen/node_modules/
+.cargo/
+.DS_Store
