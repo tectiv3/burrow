@@ -69,7 +69,9 @@
               pkgs.cmake
               pkgs.pkg-config
             ];
-            buildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.apple-sdk;
+            buildInputs =
+              [ pkgs.aws-lc ]
+              ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.apple-sdk;
 
             # Workspace tests spawn built binaries, git, and the fake-ssh
             # stand-in, so they are not hermetic in the Nix build sandbox.
