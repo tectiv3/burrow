@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Burrow as a launchd agent on macOS: started at login, restarted if it
+  stops. Upgrade it with upgrade-macos.sh, which also signs it so macOS
+  keeps its Local Network access across upgrades. See docs/burrow/install.md (INSTALL.md in the release archive).
+
+    cp dev.tectiv3.burrow.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.tectiv3.burrow.plist
+    launchctl bootout gui/$(id -u)/dev.tectiv3.burrow    # to stop it
+
+  The binary is /Users/user/burrow/burrow and its state the default,
+  /Users/user/.burrow; replace /Users/user with your home folder. Logs go to
+  burrow.log beside the binary.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.tectiv3.burrow</string>
+  <key>ProgramArguments</key>
+  <array>
+    <!-- Through a login shell, so agents get the PATH and API keys your
+         ~/.zprofile and ~/.zshrc set. 127.0.0.1: bind wider only with a
+         password (password-file) or on a locked-down network. To be
+         reached over a VPN as well, give the listen flag a second time
+         with the VPN's address; it is bound once the VPN is up. -->
+    <string>/bin/zsh</string>
+    <string>-lic</string>
+    <string>exec /Users/user/burrow/burrow --listen 127.0.0.1:6797</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/user/burrow/burrow.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/user/burrow/burrow.log</string>
+</dict>
+</plist>

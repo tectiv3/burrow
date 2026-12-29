@@ -1,0 +1,39 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/tectiv3/burrow"
+
+[workspace.dependencies]
+base64 = "0.22"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.151"
+paseo-client = { path = "crates/paseo-client" }
+fleet = { path = "crates/fleet" }
+term = { path = "crates/term" }
+burrow-protocol = { path = "crates/burrow-protocol" }
+burrow-tls = { path = "crates/burrow-tls" }
+burrow-daemon = { path = "crates/burrow-daemon" }
+burrow-provider = { path = "crates/burrow-provider" }
+burrow-provider-claude = { path = "crates/burrow-provider-claude" }
+burrow-provider-codex = { path = "crates/burrow-provider-codex" }
+burrow-provider-antigravity = { path = "crates/burrow-provider-antigravity" }
+burrow-provider-pi = { path = "crates/burrow-provider-pi" }
+burrow-provider-acp = { path = "crates/burrow-provider-acp" }
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+gethostname = "1.1.0"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"] }
+tokio-tungstenite = "0.28"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ureq = "3"
+uuid = { version = "1.26.1", features = ["v4"] }

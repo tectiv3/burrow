@@ -1,0 +1,76 @@
+# Working on Burrow
+
+Burrow is the standalone Rust daemon extracted from
+[Crusteo](https://github.com/chicagobuss/crusteo) that runs coding agents on one
+host and speaks the [Paseo](https://github.com/getpaseo/paseo) daemon WebSocket
+protocol (version 1). Official Paseo apps and CLI connect to it, as do the
+Crusteo desktop client and Reef (from the Crusteo repository).
+
+## Provenance and license
+
+This repository is a fork of the Burrow daemon extracted from Crusteo 0.3.3.
+It is licensed under the Apache License, Version 2.0 (see `LICENSE`). The
+`NOTICE` file records attribution to Crusteo and to Paseo, including the
+portions derived from Paseo's protocol and sources. Do not remove or weaken
+the attribution in `NOTICE`, `LICENSE`, or source-file notices.
+
+## Layout
+
+- `crates/burrow-daemon`: the `burrow` binary: listener, connections,
+  subscriptions, store, persistence, agent manager, protocol handlers.
+- `crates/burrow-protocol`: wire rules and typed payloads for protocol v1
+  (serde only, no I/O).
+- `crates/burrow-provider`: provider adapter interface and echo provider.
+- `crates/burrow-provider-*`: Claude Code, Codex, pi, Antigravity and ACP
+  provider adapters.
+- `crates/burrow-tls`: TLS and certificate handling for `wss://`.
+- `crates/fleet`: client-side directory state and timeline display.
+- `crates/paseo-client`: Paseo protocol client used for compatibility and
+  tests.
+- `crates/term`: terminal emulation shared with the daemon.
+- `docs/burrow/`: design, install, compatibility and protocol inventory docs.
+- `docs/protocol/`: protocol notes and captures.
+- `docs/reef/search.md`: Reef search protocol notes.
+- `packaging/burrow/`: systemd units, launchd plist and macOS upgrade script.
+- `scripts/`: compatibility and host-check scripts.
+
+## Key docs
+
+- `README.md`: project overview and quick start.
+- `docs/burrow/README.md`: daemon status, flags and tests.
+- `docs/burrow/install.md`: installing, running as a service, upgrading.
+- `docs/burrow/design.md`: architecture and roadmap.
+- `docs/burrow/compatibility.md`: compatibility with Paseo clients and servers.
+- `docs/burrow/protocol-inventory.md`: protocol v1 message inventory.
+
+## Build and test
+
+This fork has not been built or tested yet. Do not assume a build succeeds
+until it has been run:
+
+```sh
+cargo build --release -p burrow-daemon
+cargo test -p burrow-daemon
+```
+
+The binary is `target/release/burrow`.
+
+## Namespace rule
+
+Build and environment identity uses the `BURROW_*` namespace (for example
+`BURROW_VERSION`, `BURROW_COMMIT`, `BURROW_HOME`, `BURROW_LISTEN`). Wire-visible
+`crusteo.*` label keys and `crusteo_t*` tier prefixes are intentionally kept
+unchanged for compatibility with existing clients and persisted state. Likewise,
+`PASEO_*` environment variables and Paseo client compatibility references remain
+where the protocol or client expects them.
+
+## Comments
+
+Write code that explains itself. Where it can't, add a comment saying
+**why**: a constraint, a surprise, a reason it isn't done the obvious way,
+something elsewhere that depends on it. Don't write comments that say what
+the code does or how it does it. They go stale without anything noticing,
+and the next reader trusts them.
+
+When you edit code, fix or delete any comment there that the change makes
+wrong. Don't copy the comment density of the surrounding code.
