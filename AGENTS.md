@@ -20,6 +20,8 @@ the attribution in `NOTICE`, `LICENSE`, or source-file notices.
   subscriptions, store, persistence, agent manager, protocol handlers.
 - `crates/burrow-protocol`: wire rules and typed payloads for protocol v1
   (serde only, no I/O).
+- `crates/paseo-protocol`: sidecar reference crate generated from pinned
+  `@getpaseo/protocol` 0.23.0, with checks, codec and round-trip tests.
 - `crates/burrow-provider`: provider adapter interface and echo provider.
 - `crates/burrow-provider-*`: Claude Code, Codex, pi, Antigravity and ACP
   provider adapters.
@@ -33,6 +35,9 @@ the attribution in `NOTICE`, `LICENSE`, or source-file notices.
 - `docs/reef/search.md`: Reef search protocol notes.
 - `packaging/burrow/`: systemd units, launchd plist and macOS upgrade script.
 - `scripts/`: compatibility and host-check scripts.
+- `tools/protocol-gen/`: generator for `crates/paseo-protocol/src/generated`.
+- `parity/captures/`: Paseo 0.22.4 daemon recordings used by
+  `paseo-protocol` round-trip tests.
 
 ## Key docs
 
@@ -54,6 +59,33 @@ cargo test -p burrow-daemon
 ```
 
 The binary is `target/release/burrow`.
+
+## Protocol pipeline
+
+`crates/paseo-protocol` is a sidecar reference crate generated from the pinned
+`@getpaseo/protocol` 0.23.0 package. `burrow-protocol` and the daemon still use
+Burrow's hand-written subset; the sidecar is reference and validation only.
+
+From `tools/protocol-gen`:
+
+```sh
+npm install
+npm run generate    # rewrites crates/paseo-protocol/src/generated
+npm run compare     # differential check against @getpaseo/protocol's validator
+npm run typecheck
+```
+
+From the repository root:
+
+```sh
+cargo test -p paseo-protocol
+```
+
+To bump the Paseo protocol version, change the pinned version in
+`tools/protocol-gen/package.json`, refresh the lockfile with `npm install`,
+regenerate with `npm run generate`, then run `npm run typecheck`,
+`npm run compare` and `cargo test -p paseo-protocol`. Do not edit
+`crates/paseo-protocol/src/generated` by hand.
 
 ## Namespace rule
 

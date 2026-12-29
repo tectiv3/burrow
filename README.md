@@ -31,6 +31,9 @@ Burrow uses your own installed agent CLIs:
 
 - `crates/burrow-daemon`: the `burrow` binary.
 - `crates/burrow-protocol`: protocol v1 wire types and rules.
+- `crates/paseo-protocol`: sidecar reference crate generated from the pinned
+  `@getpaseo/protocol` 0.23.0 package, with schema checks, codec and round-trip
+  tests.
 - `crates/burrow-provider`: provider interface and echo provider.
 - `crates/burrow-provider-claude`, `-codex`, `-pi`, `-antigravity`, `-acp`:
   provider adapters.
@@ -40,6 +43,10 @@ Burrow uses your own installed agent CLIs:
 - `docs/burrow/`, `docs/protocol/`, `docs/reef/search.md`: documentation.
 - `packaging/burrow/`: systemd units, launchd plist and upgrade script.
 - `scripts/`: compatibility and host-check scripts.
+- `tools/protocol-gen/`: Node generator that turns `@getpaseo/protocol` into
+  `crates/paseo-protocol/src/generated`.
+- `parity/captures/`: Paseo 0.22.4 daemon recordings used by
+  `paseo-protocol` round-trip tests.
 
 ## Quick start
 
@@ -55,6 +62,36 @@ binaries for this repository yet.
 
 For service setup, TLS, passwords, upgrading and moving a host from Paseo, see
 [docs/burrow/install.md](docs/burrow/install.md).
+
+## Protocol pipeline
+
+`crates/paseo-protocol` is a sidecar reference implementation generated from
+the pinned `@getpaseo/protocol` 0.23.0 package. The daemon and
+`burrow-protocol` still use Burrow's hand-written protocol subset; the sidecar
+is used for reference and validation.
+
+From `tools/protocol-gen`:
+
+```sh
+npm install
+npm run generate    # rewrites crates/paseo-protocol/src/generated
+npm run compare     # differential check against @getpaseo/protocol's validator
+npm run typecheck
+```
+
+From the repository root:
+
+```sh
+cargo test -p paseo-protocol
+```
+
+`paseo-protocol`'s recordings test reads the Paseo 0.22.4 captures in
+`parity/captures` and checks that each message survives decode and encode.
+
+To move to a new Paseo protocol release, change the pin in
+`tools/protocol-gen/package.json`, install to refresh the lockfile, run
+`npm run generate`, then `npm run typecheck`, `npm run compare` and
+`cargo test -p paseo-protocol`.
 
 ## Documentation
 
@@ -77,4 +114,4 @@ versions checked and the current limitations.
 ## License and attribution
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and
-[NOTICE](NOTICE) for attribution to Crusteo and Paseo.
+[NOTICE](NOTICE) for attribution to Crusteo, Paseo and Corso.

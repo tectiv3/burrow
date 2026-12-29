@@ -47,5 +47,17 @@ reimplemented in Rust, as are Paseo's schedules and push notifications.
 Burrow is not affiliated with or endorsed by the Paseo project either.
 
 -------------------------------------------------------------------------------
+Corso
+https://github.com/kentwaitfor/corso
+Licensed under the Apache License, Version 2.0
+
+The protocol generator in tools/protocol-gen, the checks, codec and test
+scaffolding in crates/paseo-protocol, and the recorded messages in
+parity/captures were adapted from Corso. The generated Rust types are produced
+from @getpaseo/protocol 0.23.0 (Paseo, credited above); the sidecar crate is
+kept as a reference and validation tool alongside Burrow's hand-written
+protocol implementation.
+
+-------------------------------------------------------------------------------
 Other Rust crate dependencies are used under their own licenses, as declared
 in their Cargo manifests.

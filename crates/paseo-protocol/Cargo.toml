@@ -1,0 +1,15 @@
+[package]
+name = "paseo-protocol"
+version.workspace = true
+description = "Message types, checks and codec for Paseo's client and daemon protocol."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+url = "2"
