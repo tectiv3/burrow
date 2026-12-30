@@ -534,18 +534,18 @@ fn user_home() -> PathBuf {
 /// password asked for would let everyone in.
 fn daemon_password(
     file: Option<&std::path::Path>,
-) -> anyhow::Result<Option<burrow_daemon::auth::Password>> {
+) -> anyhow::Result<(Option<burrow_daemon::auth::Password>, bool)> {
     use burrow_daemon::auth::Password;
     if let Some(raw) = std::env::var_os("PASEO_PASSWORD") {
         let text = raw
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("PASEO_PASSWORD is not valid UTF-8"))?;
         if let Some(password) = Password::new(text) {
-            return Ok(Some(password));
+            return Ok((Some(password), true));
         }
     }
     let Some(file) = file else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let text = match burrow_provider::owner_only::read(file) {
         Ok(Some(text)) => text,
@@ -554,7 +554,7 @@ fn daemon_password(
     };
     let first = text.lines().next().unwrap_or_default();
     match Password::new(first) {
-        Some(password) => Ok(Some(password)),
+        Some(password) => Ok((Some(password), false)),
         None => anyhow::bail!("the password file {} is empty", file.display()),
     }
 }
@@ -1519,7 +1519,7 @@ async fn main() -> anyhow::Result<()> {
     let hostname = args
         .hostname
         .or_else(|| gethostname::gethostname().into_string().ok());
-    let password = daemon_password(args.password_file.as_deref())?;
+    let (password, password_managed_by_env) = daemon_password(args.password_file.as_deref())?;
     let paseo_home = paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
     if password.is_none() && !args.no_paseo_lock && paseo_has_password(&paseo_home) {
         anyhow::bail!(
@@ -1542,6 +1542,7 @@ async fn main() -> anyhow::Result<()> {
         hostnames: args.hostnames,
         allowed_origins: args.allowed_origins,
         password,
+        password_managed_by_env,
         timing: daemon::Timing::default(),
         worktrees_root,
         push_url: (!args.no_push)

@@ -211,6 +211,19 @@ pub struct ResolvedDeviceCredential {
     pub account: AccountEntry,
 }
 
+/// What admission learns from a proven device key already in the store.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SavedDeviceCredential {
+    /// A live credential and its live account; `lastUsedAt` was recorded.
+    Live(ResolvedDeviceCredential),
+    /// The key's credential was revoked.
+    CredentialRevoked,
+    /// The key's credential belongs to a revoked or missing account.
+    AccountRevoked,
+    /// No saved credential for this key, or only an expired one.
+    None,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PasswordEnrollment {
     pub account: AccountEntry,
@@ -417,6 +430,7 @@ struct UpsertedCredential {
 #[derive(Debug)]
 pub struct AccessStore {
     path: PathBuf,
+    durable: bool,
     state: Mutex<StoredState>,
 }
 
@@ -438,6 +452,7 @@ impl AccessStore {
                 let _ = set_private_file_permissions(&path);
                 Ok(Self {
                     path,
+                    durable: true,
                     state: Mutex::new(state),
                 })
             }
@@ -446,10 +461,20 @@ impl AccessStore {
                 write_state_atomic(&path, &state)?;
                 Ok(Self {
                     path,
+                    durable: true,
                     state: Mutex::new(state),
                 })
             }
             Err(error) => Err(AccessStoreOpenError::Io(error)),
+        }
+    }
+
+    /// The open owner state without a file, for a daemon with no home.
+    pub fn in_memory(now: SystemTime) -> Self {
+        Self {
+            path: PathBuf::new(),
+            durable: false,
+            state: Mutex::new(StoredState::seeded(&iso_from_system_time(now))),
         }
     }
 
@@ -464,9 +489,11 @@ impl AccessStore {
     }
 
     fn commit_locked(&self, guard: &mut StoredState, next: StoredState) -> Result<(), AccessError> {
-        write_state_atomic(&self.path, &next).map_err(|error| {
-            AccessError::NotSaved(format!("Failed to save access state: {error}"))
-        })?;
+        if self.durable {
+            write_state_atomic(&self.path, &next).map_err(|error| {
+                AccessError::NotSaved(format!("Failed to save access state: {error}"))
+            })?;
+        }
         *guard = next;
         Ok(())
     }
@@ -880,6 +907,56 @@ impl AccessStore {
     ) -> Option<ResolvedDeviceCredential> {
         let state = self.lock_state();
         find_live_device_credential(&state, public_key_b64, system_time_ms(now))
+    }
+
+    /// Resolves a proven device key for admission, recording `lastUsedAt` on a
+    /// live credential and distinguishing a revoked credential from a revoked
+    /// account. Expired credentials are dead and look absent, as in Paseo.
+    pub fn admit_device_credential(
+        &self,
+        public_key_b64: &str,
+        now: SystemTime,
+    ) -> Result<SavedDeviceCredential, AccessError> {
+        let now_ms = system_time_ms(now);
+        let now_iso = clock::iso_from_ms(now_ms);
+        let mut guard = self.lock_state();
+        let Some(existing) = guard
+            .credentials
+            .iter()
+            .find(|credential| credential.public_key_b64 == public_key_b64)
+            .cloned()
+        else {
+            return Ok(SavedDeviceCredential::None);
+        };
+        if find_active_account(&guard, &existing.account_id).is_none() {
+            return Ok(SavedDeviceCredential::AccountRevoked);
+        }
+        if existing.revoked_at.is_some() {
+            return Ok(SavedDeviceCredential::CredentialRevoked);
+        }
+        if !is_live_credential(&existing, now_ms) {
+            return Ok(SavedDeviceCredential::None);
+        }
+        let mut next = guard.clone();
+        let credential = next
+            .credentials
+            .iter_mut()
+            .find(|credential| credential.id == existing.id)
+            .expect("saved credential exists");
+        credential.last_used_at = now_iso;
+        let account = account_entry_from_state(&next, &existing.account_id, now_ms, true)
+            .expect("active account has an entry");
+        let credential = next
+            .credentials
+            .iter()
+            .find(|credential| credential.id == existing.id)
+            .expect("saved credential exists")
+            .entry();
+        self.commit_locked(&mut guard, next)?;
+        Ok(SavedDeviceCredential::Live(ResolvedDeviceCredential {
+            credential,
+            account,
+        }))
     }
 
     /// Updates `lastUsedAt` for a live saved credential and commits atomically.

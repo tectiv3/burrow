@@ -151,7 +151,7 @@ async fn an_old_protocol_is_rejected_with_a_frame_then_4003() {
     let rejected = next_json(&mut ws).await;
     assert_eq!(
         rejected,
-        json!({"type": "hello.rejected", "reason": "incompatible_protocol", "accepts": ["password"]})
+        json!({"type": "hello.rejected", "reason": "incompatible_protocol", "accepts": []})
     );
     assert_eq!(
         close_of(&mut ws).await,

@@ -3,12 +3,15 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
+use burrow_protocol::access::AccessMode;
 use burrow_protocol::codes::{OUTBOUND_HIGH_WATER_BYTES, close};
 use burrow_protocol::envelope::{
-    Inbound, InboundError, RejectReason, hello_rejected, parse_inbound, pong, status_error,
+    HELLO_PROOF, HelloProof, Inbound, InboundError, RejectReason, hello_challenge,
+    hello_rejected_with, parse_inbound, pong, status_error,
 };
-use burrow_protocol::hello::{Hello, capability};
+use burrow_protocol::hello::{ClientType, Hello, capability};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -20,8 +23,19 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tracing::{debug, info, warn};
 
+use crate::access_store::{
+    AccessError, AccessRoute, OWNER_ACCOUNT_ID, ProvenDevice, SavedDeviceCredential,
+};
 use crate::agent_requests::ClientShape;
+use crate::auth::{
+    Admission, AuthMethod, PasswordAttemptResult, credential_matches, password_source_key,
+    route_for,
+};
+use crate::connections::{CloseSignal, ConnectionId, ConnectionView};
 use crate::daemon::Daemon;
+use crate::device_auth::{
+    generate_nonce, is_valid_ed25519_public_key_b64, verify_device_auth_challenge,
+};
 use crate::handlers;
 use crate::server::HeaderAuth;
 use crate::subscriptions::Subscriptions;
@@ -31,7 +45,7 @@ type Socket = WebSocketStream<burrow_tls::Conn>;
 enum Out {
     Text(String),
     Binary(Vec<u8>),
-    Close(u16, &'static str),
+    Close(u16, String),
 }
 
 /// Another way onto a connection's outbound queue, in order with its
@@ -171,13 +185,17 @@ fn spawn_writer(
 
 /// How a connection ends.
 enum End {
-    /// Send a close frame with this code and reason.
+    /// Send a close frame with this code and a static reason.
     Close((u16, &'static str)),
+    /// Send a close frame with this code and an owned reason.
+    CloseWith(u16, String),
     /// Drop the TCP connection without a close frame; the client sees 1006.
     Terminate(&'static str),
     /// The client closed or the transport failed.
     Gone,
 }
+
+const THROTTLED_CLOSE: (u16, &str) = (1013, "Too many password attempts");
 
 pub async fn run(
     daemon: Arc<Daemon>,
@@ -201,39 +219,78 @@ pub async fn run(
     // A wrong bearer token is closed before any hello (Paseo's
     // `attachAuthenticatedSocket`); a right one stands for the hello's
     // password.
-    let admission = match header {
-        HeaderAuth::Refused => Err(End::Close(close::INCORRECT_PASSWORD)),
-        HeaderAuth::Admitted => Ok(Admission::Admitted),
-        HeaderAuth::None => Ok(Admission::Ask {
-            password: daemon.config.password.as_ref(),
-            local: &daemon.local_credential,
-        }),
-    };
-    let hello = match admission {
-        Ok(admission) => await_hello(&mut stream, &mut out, timing.hello_timeout, admission).await,
-        Err(end) => {
+    let hello = match header {
+        HeaderAuth::Refused => {
             warn!(%peer, "refused a connection with a wrong password in its headers");
-            Err(end)
+            Err(End::Close(close::INCORRECT_PASSWORD))
+        }
+        header => {
+            await_hello(
+                &daemon,
+                &mut stream,
+                &mut out,
+                timing.hello_timeout,
+                peer,
+                header,
+            )
+            .await
         }
     };
     let end = match hello {
         Ok(hello) => {
-            info!(%peer, client_id = hello.client_id(), "client connected");
+            info!(%peer, client_id = hello.hello.client_id(), "client connected");
             let shape = ClientShape {
-                compact_provider_snapshots: hello.has(capability::COMPACT_PROVIDER_SNAPSHOTS),
-                chunked_terminal_replay: hello.has(capability::TERMINAL_CHUNKED_REPLAY),
-                owned_subscriptions: hello.has(capability::OWNED_SUBSCRIPTIONS),
-                active_turn_behaviors: hello.has(capability::AGENT_ACTIVE_TURN_BEHAVIORS),
-                provider_switches: hello.has(capability::TIMELINE_PROVIDER_SWITCHES),
-                waiting_status: hello.has(capability::WORKSPACE_WAITING_STATUS),
+                compact_provider_snapshots: hello.hello.has(capability::COMPACT_PROVIDER_SNAPSHOTS),
+                chunked_terminal_replay: hello.hello.has(capability::TERMINAL_CHUNKED_REPLAY),
+                owned_subscriptions: hello.hello.has(capability::OWNED_SUBSCRIPTIONS),
+                active_turn_behaviors: hello.hello.has(capability::AGENT_ACTIVE_TURN_BEHAVIORS),
+                provider_switches: hello.hello.has(capability::TIMELINE_PROVIDER_SWITCHES),
+                waiting_status: hello.hello.has(capability::WORKSPACE_WAITING_STATUS),
             };
             out.waiting_status = shape.waiting_status;
-            session(&daemon, &mut stream, &mut out, shape, shutdown).await
+            let admission = hello.admission;
+            let view = ConnectionView {
+                account_id: admission.account_id.clone(),
+                credential_id: admission.credential_id.clone(),
+                device_key: admission.device_key.clone(),
+                auth_method: admission.auth_method,
+                route: admission.route,
+                session_id: None,
+            };
+            let (registration, close_rx) = daemon.connections.register(view);
+            let connection_id = registration.id();
+            if let Some(replaced) = &admission.replaced_credential_id {
+                let closed = daemon
+                    .connections
+                    .close_credential(replaced, "Credential revoked");
+                if closed > 0 {
+                    info!(closed, credential_id = %replaced, "closed connections bound to a replaced credential");
+                }
+            }
+            out.send(&daemon.server_info_for(&admission).frame());
+            let end = session(
+                &daemon,
+                &mut stream,
+                &mut out,
+                shape,
+                shutdown,
+                connection_id,
+                close_rx,
+            )
+            .await;
+            drop(registration);
+            end
         }
         Err(end) => end,
     };
     match end {
         End::Close((code, reason)) => {
+            debug!(%peer, code, reason, "closing");
+            let _ = out.tx.send(Out::Close(code, reason.to_string()));
+            drop(out);
+            let _ = timeout(std::time::Duration::from_secs(2), writer).await;
+        }
+        End::CloseWith(code, reason) => {
             debug!(%peer, code, reason, "closing");
             let _ = out.tx.send(Out::Close(code, reason));
             drop(out);
@@ -251,66 +308,133 @@ pub async fn run(
     }
 }
 
-/// How a hello is admitted.
-enum Admission<'a> {
-    /// The upgrade carried the password.
-    Admitted,
-    /// By its `auth`: the daemon's password, when it has one, or its local
-    /// credential ([`crate::auth::admit`]).
-    Ask {
-        password: Option<&'a crate::auth::Password>,
-        local: &'a str,
-    },
+struct AdmittedHello {
+    hello: Hello,
+    admission: Admission,
 }
 
-/// Waits for the first frame, which must be a valid hello, and admits it.
+enum FrameRead {
+    Text(String),
+    Binary,
+    Closed,
+    Timeout,
+}
+
+async fn read_frame(stream: &mut SplitStream<Socket>, deadline: Instant) -> FrameRead {
+    loop {
+        let frame = tokio::select! {
+            frame = stream.next() => frame,
+            _ = sleep_until(deadline) => return FrameRead::Timeout,
+        };
+        match frame {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return FrameRead::Closed,
+            Some(Ok(Message::Text(text))) => return FrameRead::Text(text.to_string()),
+            Some(Ok(Message::Binary(_))) => return FrameRead::Binary,
+            Some(Ok(_)) => continue, // control frames
+        }
+    }
+}
+
+fn close_for_reason(reason: RejectReason) -> (u16, &'static str) {
+    match reason {
+        RejectReason::IncompatibleProtocol => close::INCOMPATIBLE_PROTOCOL,
+        RejectReason::PasswordRequired => close::PASSWORD_REQUIRED,
+        RejectReason::IncorrectPassword => close::INCORRECT_PASSWORD,
+        RejectReason::AuthRequired => (4401, "Authentication required"),
+        RejectReason::InvalidCredential => (4401, "Invalid credential"),
+        RejectReason::CredentialRevoked => (4401, "Device access revoked"),
+        RejectReason::InvalidInvite => (4401, "Invalid invite"),
+        RejectReason::InviteExpired => (4401, "Invite expired"),
+        RejectReason::InviteUsed => (4401, "Invite already used"),
+        RejectReason::AccountRevoked => (4401, "Account revoked"),
+    }
+}
+
+fn reject_hello(
+    out: &mut Outbox,
+    daemon: &Daemon,
+    reason: RejectReason,
+    message: Option<&str>,
+) -> End {
+    let password_configured = daemon.config.password.is_some();
+    out.send(&hello_rejected_with(
+        reason,
+        reason.accepts(password_configured),
+        message,
+        None,
+    ));
+    End::Close(close_for_reason(reason))
+}
+
+fn client_type_name(client_type: ClientType) -> &'static str {
+    match client_type {
+        ClientType::Mobile => "mobile",
+        ClientType::Browser => "browser",
+        ClientType::Cli => "cli",
+        ClientType::Mcp => "mcp",
+        ClientType::Hub => "hub",
+    }
+}
+
+fn device_label(hello: &Hello, fallback: &str) -> String {
+    let raw = hello
+        .device
+        .as_ref()
+        .and_then(|device| device.label.as_deref())
+        .unwrap_or(fallback);
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Waits for the first frame, which must be a valid hello, completes any
+/// device challenge/proof handshake, and admits it.
 async fn await_hello(
+    daemon: &Daemon,
     stream: &mut SplitStream<Socket>,
     out: &mut Outbox,
     hello_timeout: std::time::Duration,
-    admission: Admission<'_>,
-) -> Result<Hello, End> {
+    peer: SocketAddr,
+    header: HeaderAuth,
+) -> Result<AdmittedHello, End> {
     let deadline = Instant::now() + hello_timeout;
     let hello = loop {
-        let frame = tokio::select! {
-            frame = stream.next() => frame,
-            _ = sleep_until(deadline) => return Err(End::Close(close::HELLO_TIMEOUT)),
-        };
-        match frame {
-            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return Err(End::Gone),
-            Some(Ok(Message::Text(text))) => match parse_inbound(text.as_str()) {
+        match read_frame(stream, deadline).await {
+            FrameRead::Text(text) => match parse_inbound(text.as_str()) {
                 Ok(Inbound::Hello(hello)) => break *hello,
+                Err(InboundError::UnknownFrame(kind)) if kind == HELLO_PROOF => {
+                    return Err(reject_hello(
+                        out,
+                        daemon,
+                        RejectReason::InvalidCredential,
+                        Some("Device proof without a challenge"),
+                    ));
+                }
                 Ok(_) | Err(InboundError::UnknownFrame(_)) => {
                     return Err(End::Close(close::MESSAGE_BEFORE_HELLO));
                 }
                 Err(_) => return Err(End::Close(close::INVALID_HELLO)),
             },
-            Some(Ok(Message::Binary(_))) => return Err(End::Close(close::MESSAGE_BEFORE_HELLO)),
-            Some(Ok(_)) => continue, // control frames
+            FrameRead::Binary => return Err(End::Close(close::MESSAGE_BEFORE_HELLO)),
+            FrameRead::Closed => return Err(End::Gone),
+            FrameRead::Timeout => return Err(End::Close(close::HELLO_TIMEOUT)),
         }
     };
     // An `auth` of another shape fails Paseo's hello schema.
     if !crate::auth::auth_well_formed(hello.auth.as_ref()) {
         return Err(End::Close(close::INVALID_HELLO));
     }
-    // Paseo's order: protocol version, then auth, then the clientId.
     if hello.protocol_version < 1 {
-        if hello.wants_rejection_frame() {
-            out.send(&hello_rejected(RejectReason::IncompatibleProtocol));
-        }
-        return Err(End::Close(close::INCOMPATIBLE_PROTOCOL));
-    }
-    if let Admission::Ask { password, local } = admission
-        && let Err(reason) = crate::auth::admit(password, local, hello.auth.as_ref())
-    {
-        // `rejectHello`: the frame to a client that reads it, then the close.
-        if hello.wants_rejection_frame() {
-            out.send(&hello_rejected(reason));
-        }
-        return Err(End::Close(match reason {
-            RejectReason::PasswordRequired => close::PASSWORD_REQUIRED,
-            _ => close::INCORRECT_PASSWORD,
-        }));
+        return Err(reject_hello(
+            out,
+            daemon,
+            RejectReason::IncompatibleProtocol,
+            None,
+        ));
     }
     if hello.client_id().is_empty() {
         return Err(End::Close(close::INVALID_HELLO));
@@ -318,7 +442,386 @@ async fn await_hello(
     if hello.has_reserved_client_id() {
         return Err(End::Close(close::INVALID_PLUGIN_CLIENT_ID));
     }
-    Ok(hello)
+
+    let mut proven_device = None;
+    if let Some(device) = &hello.device {
+        if !hello.has(capability::DEVICE_AUTH) {
+            return Err(reject_hello(
+                out,
+                daemon,
+                RejectReason::InvalidCredential,
+                Some("device_auth capability is required to sign in this device"),
+            ));
+        }
+        if !is_valid_ed25519_public_key_b64(&device.public_key_b64) {
+            return Err(reject_hello(
+                out,
+                daemon,
+                RejectReason::InvalidCredential,
+                Some("Invalid device public key"),
+            ));
+        }
+        let nonce = match generate_nonce() {
+            Ok(nonce) => nonce,
+            Err(_) => return Err(End::CloseWith(1011, "Internal error".into())),
+        };
+        out.send(&hello_challenge(
+            nonce.clone(),
+            daemon.daemon_public_key_b64(),
+            daemon.config.server_id.clone(),
+        ));
+        let proof_deadline = Instant::now() + hello_timeout;
+        let proof_value = loop {
+            match read_frame(stream, proof_deadline).await {
+                FrameRead::Text(text) => {
+                    let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+                    if let Some(value) = value
+                        && value.get("type").and_then(serde_json::Value::as_str)
+                            == Some(HELLO_PROOF)
+                    {
+                        break value;
+                    }
+                    return Err(reject_hello(
+                        out,
+                        daemon,
+                        RejectReason::InvalidCredential,
+                        Some("Invalid device proof"),
+                    ));
+                }
+                FrameRead::Binary => {
+                    return Err(reject_hello(
+                        out,
+                        daemon,
+                        RejectReason::InvalidCredential,
+                        Some("Invalid device proof"),
+                    ));
+                }
+                FrameRead::Closed => return Err(End::Gone),
+                FrameRead::Timeout => {
+                    return Err(reject_hello(
+                        out,
+                        daemon,
+                        RejectReason::InvalidCredential,
+                        Some("Device challenge expired"),
+                    ));
+                }
+            }
+        };
+        let proof = match HelloProof::from_frame(proof_value) {
+            Ok(proof) => proof,
+            Err(_) => {
+                return Err(reject_hello(
+                    out,
+                    daemon,
+                    RejectReason::InvalidCredential,
+                    Some("Invalid device proof"),
+                ));
+            }
+        };
+        if !verify_device_auth_challenge(
+            &device.public_key_b64,
+            &proof.signature_b64,
+            &daemon.config.server_id,
+            daemon.daemon_public_key_b64(),
+            &nonce,
+        ) {
+            return Err(reject_hello(
+                out,
+                daemon,
+                RejectReason::InvalidCredential,
+                Some("Device signature verification failed"),
+            ));
+        }
+        let client_type = client_type_name(hello.client_type);
+        proven_device = Some(ProvenDevice {
+            public_key_b64: device.public_key_b64.clone(),
+            label: device_label(&hello, client_type),
+            client_type: client_type.to_string(),
+        });
+    }
+
+    let route = route_for(peer);
+    let source_key = password_source_key(peer);
+    match decide_admission(daemon, &hello, proven_device, header, route, &source_key).await {
+        Ok(admission) => Ok(AdmittedHello { hello, admission }),
+        Err(DecideError::Reject { reason, message }) => {
+            let password_configured = daemon.config.password.is_some();
+            out.send(&hello_rejected_with(
+                reason,
+                reason.accepts(password_configured),
+                Some(&message),
+                None,
+            ));
+            Err(End::Close(close_for_reason(reason)))
+        }
+        Err(DecideError::Throttled) => Err(End::Close(THROTTLED_CLOSE)),
+        Err(DecideError::Internal(message)) => {
+            warn!(%peer, %message, "admission failed internally");
+            Err(End::CloseWith(1011, "Internal error".into()))
+        }
+    }
+}
+
+enum DecideError {
+    Reject {
+        reason: RejectReason,
+        message: String,
+    },
+    Throttled,
+    Internal(String),
+}
+
+impl DecideError {
+    fn reject(reason: RejectReason, message: impl Into<String>) -> Self {
+        Self::Reject {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+fn owner_admission(
+    daemon: &Daemon,
+    route: AccessRoute,
+    auth_method: AuthMethod,
+    credential_id: Option<String>,
+    device_key: Option<String>,
+    replaced_credential_id: Option<String>,
+) -> Admission {
+    let summary = daemon.access.account_summary(OWNER_ACCOUNT_ID);
+    let (account_label, avatar_revision) = match summary {
+        Some(summary) => (summary.label, summary.avatar_revision),
+        None => ("Owner".to_string(), None),
+    };
+    Admission {
+        account_id: OWNER_ACCOUNT_ID.to_string(),
+        account_label,
+        avatar_revision,
+        credential_id,
+        device_key,
+        auth_method,
+        route,
+        replaced_credential_id,
+    }
+}
+
+fn access_error_to_decide(error: AccessError) -> DecideError {
+    match error {
+        AccessError::DeviceKeyConflict(_) | AccessError::InvalidCredential(_) => {
+            DecideError::Reject {
+                reason: RejectReason::InvalidCredential,
+                message: error.message().to_string(),
+            }
+        }
+        AccessError::InvalidInvite(_) => DecideError::Reject {
+            reason: RejectReason::InvalidInvite,
+            message: error.message().to_string(),
+        },
+        AccessError::InviteExpired(_) => DecideError::Reject {
+            reason: RejectReason::InviteExpired,
+            message: error.message().to_string(),
+        },
+        AccessError::InviteUsed(_) => DecideError::Reject {
+            reason: RejectReason::InviteUsed,
+            message: error.message().to_string(),
+        },
+        AccessError::AccountRevoked(_) => DecideError::Reject {
+            reason: RejectReason::AccountRevoked,
+            message: error.message().to_string(),
+        },
+        AccessError::NotSaved(message) => DecideError::Internal(message),
+        other => DecideError::Reject {
+            reason: RejectReason::InvalidCredential,
+            message: other.message().to_string(),
+        },
+    }
+}
+
+async fn decide_admission(
+    daemon: &Daemon,
+    hello: &Hello,
+    proven_device: Option<ProvenDevice>,
+    header: HeaderAuth,
+    route: AccessRoute,
+    source_key: &str,
+) -> Result<Admission, DecideError> {
+    let now = SystemTime::now();
+    let device_key = proven_device
+        .as_ref()
+        .map(|device| device.public_key_b64.clone());
+    let auth_kind = hello.auth.as_ref().and_then(|auth| auth["kind"].as_str());
+
+    // 1. An invitation wins over a saved credential and a password, and a
+    // password sent alongside it is not looked at.
+    if let Some(token) = hello.invite.as_deref() {
+        let Some(device) = &proven_device else {
+            return Err(DecideError::reject(
+                RejectReason::InvalidInvite,
+                "Device verification is required to redeem an invite",
+            ));
+        };
+        let redemption = daemon
+            .access
+            .redeem_invitation(
+                token,
+                &device.public_key_b64,
+                &device.label,
+                &device.client_type,
+                now,
+            )
+            .map_err(access_error_to_decide)?;
+        return Ok(Admission {
+            account_id: redemption.account.id,
+            account_label: redemption.account.label,
+            avatar_revision: redemption.account.avatar_revision,
+            credential_id: Some(redemption.credential.id),
+            device_key,
+            auth_method: AuthMethod::Invite,
+            route,
+            replaced_credential_id: redemption.replaced.map(|replaced| replaced.credential_id),
+        });
+    }
+
+    // 2. A live saved credential admits its account and beats a wrong
+    // password.
+    if let Some(device) = &proven_device {
+        match daemon
+            .access
+            .admit_device_credential(&device.public_key_b64, now)
+            .map_err(access_error_to_decide)?
+        {
+            SavedDeviceCredential::Live(found) => {
+                return Ok(Admission {
+                    account_id: found.account.id,
+                    account_label: found.account.label,
+                    avatar_revision: found.account.avatar_revision,
+                    credential_id: Some(found.credential.id),
+                    device_key,
+                    auth_method: AuthMethod::Credential,
+                    route,
+                    replaced_credential_id: None,
+                });
+            }
+            SavedDeviceCredential::CredentialRevoked => {
+                return Err(DecideError::reject(
+                    RejectReason::CredentialRevoked,
+                    "Device signed out",
+                ));
+            }
+            SavedDeviceCredential::AccountRevoked => {
+                return Err(DecideError::reject(
+                    RejectReason::AccountRevoked,
+                    "Account is revoked",
+                ));
+            }
+            SavedDeviceCredential::None => {}
+        }
+    }
+
+    // 3. The host password (or the local credential).
+    if daemon.config.password.is_some() {
+        if auth_kind == Some("localCredential") {
+            let token = hello
+                .auth
+                .as_ref()
+                .and_then(|auth| auth["token"].as_str())
+                .unwrap_or_default();
+            if credential_matches(&daemon.local_credential, token) {
+                daemon.password_limiter.reset(source_key);
+                return Ok(owner_admission(
+                    daemon,
+                    route,
+                    AuthMethod::LocalCredential,
+                    None,
+                    device_key,
+                    None,
+                ));
+            }
+            return Err(DecideError::reject(
+                RejectReason::IncorrectPassword,
+                "Incorrect password",
+            ));
+        }
+        if matches!(header, HeaderAuth::Admitted) {
+            daemon.password_limiter.reset(source_key);
+            return Ok(owner_admission(
+                daemon,
+                route,
+                AuthMethod::Password,
+                None,
+                device_key,
+                None,
+            ));
+        }
+        if auth_kind == Some("password") {
+            let candidate = hello
+                .auth
+                .as_ref()
+                .and_then(|auth| auth["password"].as_str())
+                .unwrap_or_default();
+            match daemon.verify_password(source_key, candidate).await {
+                PasswordAttemptResult::Correct => {
+                    let mut credential_id = None;
+                    let mut replaced_credential_id = None;
+                    if let Some(device) = &proven_device
+                        && !hello.has(capability::KEEPS_HOST_PASSWORD)
+                    {
+                        let enrolled = daemon
+                            .access
+                            .enroll_password_device(
+                                &device.public_key_b64,
+                                &device.label,
+                                &device.client_type,
+                                true,
+                                true,
+                                now,
+                            )
+                            .map_err(access_error_to_decide)?;
+                        credential_id = Some(enrolled.credential.id);
+                        replaced_credential_id =
+                            enrolled.replaced.map(|replaced| replaced.credential_id);
+                    }
+                    return Ok(owner_admission(
+                        daemon,
+                        route,
+                        AuthMethod::Password,
+                        credential_id,
+                        device_key,
+                        replaced_credential_id,
+                    ));
+                }
+                PasswordAttemptResult::Incorrect => {
+                    return Err(DecideError::reject(
+                        RejectReason::IncorrectPassword,
+                        "Incorrect password",
+                    ));
+                }
+                PasswordAttemptResult::Throttled => return Err(DecideError::Throttled),
+            }
+        }
+        return Err(DecideError::reject(
+            RejectReason::PasswordRequired,
+            "Host password required",
+        ));
+    }
+
+    // 4. Direct connections need an invite under protected mode; loopback is
+    // local and never does.
+    if route == AccessRoute::Direct && daemon.access.policy().mode == AccessMode::Protected {
+        return Err(DecideError::reject(
+            RejectReason::AuthRequired,
+            "Invite required",
+        ));
+    }
+
+    Ok(owner_admission(
+        daemon,
+        route,
+        AuthMethod::Unprotected,
+        None,
+        device_key,
+        None,
+    ))
 }
 
 /// Forgets a connection's client ([`crate::push::Clients`]), and the Reef
@@ -340,6 +843,8 @@ async fn session(
     out: &mut Outbox,
     shape: ClientShape,
     mut shutdown: watch::Receiver<bool>,
+    _connection_id: ConnectionId,
+    mut close_rx: mpsc::UnboundedReceiver<CloseSignal>,
 ) -> End {
     // Replies to requests that finish later (agent operations).
     let (late, mut late_replies) = mpsc::unbounded_channel();
@@ -354,7 +859,6 @@ async fn session(
     });
     // However the session ends, notifications forget this client.
     let _gone = Gone(daemon, subs.connection());
-    out.send(&daemon.server_info().frame());
 
     // Claimed by the first bare ping; renewed by every inbound frame after.
     let mut lease: Option<Instant> = None;
@@ -420,6 +924,7 @@ async fn session(
                 Err(broadcast::error::RecvError::Closed) => return End::Close(close::SHUTTING_DOWN),
             },
             Some(reply) = late_replies.recv() => out.send(&reply),
+            Some(signal) = close_rx.recv() => return End::CloseWith(signal.code, signal.reason),
             _ = lease_check.tick() => {
                 if lease.is_some_and(|last| last.elapsed() > timing.lease) {
                     return End::Terminate("socket lease expired");

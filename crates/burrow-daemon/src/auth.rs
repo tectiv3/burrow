@@ -19,12 +19,18 @@
 //! set-password` is given to Burrow again (`PASEO_PASSWORD` or
 //! `--password-file`).
 
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use burrow_protocol::envelope::RejectReason;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::access_store::AccessRoute;
 
 /// The local credential's file, in Paseo's home and in Burrow's.
 pub const CREDENTIAL_FILE: &str = "local-credential";
@@ -73,6 +79,12 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Whether `candidate` is the local credential `expected`, compared in
+/// constant time.
+pub fn credential_matches(expected: &str, candidate: &str) -> bool {
+    !expected.is_empty() && same(&digest(expected), &digest(candidate))
+}
+
 /// A fresh local credential: 32 random bytes, base64url without padding, as
 /// Paseo's `writeLocalCredential` (43 characters, which Paseo's CLI checks).
 pub fn new_credential() -> String {
@@ -95,6 +107,44 @@ pub fn auth_well_formed(auth: Option<&Value>) -> bool {
     }
 }
 
+/// How a connection was admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthMethod {
+    Unprotected,
+    Password,
+    Credential,
+    Invite,
+    LocalCredential,
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMethod::Unprotected => "unprotected",
+            AuthMethod::Password => "password",
+            AuthMethod::Credential => "credential",
+            AuthMethod::Invite => "invite",
+            AuthMethod::LocalCredential => "local_credential",
+        }
+    }
+}
+
+/// Who a connection is, settled at admission and carried by its live
+/// connection record and its `server_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admission {
+    pub account_id: String,
+    pub account_label: String,
+    pub avatar_revision: Option<String>,
+    pub credential_id: Option<String>,
+    pub device_key: Option<String>,
+    pub auth_method: AuthMethod,
+    pub route: AccessRoute,
+    /// A live credential this admission replaced; its sockets close once this
+    /// connection is admitted.
+    pub replaced_credential_id: Option<String>,
+}
+
 /// `resolveSessionAdmission`: whether a hello with `auth` is let in by a
 /// daemon with `password` whose local credential is `local`.
 pub fn admit(
@@ -109,8 +159,7 @@ pub fn admit(
         return Err(RejectReason::PasswordRequired);
     };
     let admitted = if auth["kind"] == "localCredential" {
-        let token = auth["token"].as_str().unwrap_or_default();
-        !local.is_empty() && same(&digest(token), &digest(local))
+        credential_matches(local, auth["token"].as_str().unwrap_or_default())
     } else {
         password.matches(auth["password"].as_str().unwrap_or_default())
     };
@@ -118,6 +167,237 @@ pub fn admit(
         Ok(())
     } else {
         Err(RejectReason::IncorrectPassword)
+    }
+}
+
+/// The password attempt outcome, after the per-source limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordAttemptResult {
+    Correct,
+    Incorrect,
+    Throttled,
+}
+
+const MAX_PASSWORD_BUCKETS: usize = 1024;
+const FREE_PASSWORD_FAILURES: u32 = 3;
+const PASSWORD_BACKOFF_BASE: Duration = Duration::from_millis(500);
+const PASSWORD_BACKOFF_MAX: Duration = Duration::from_millis(5000);
+const PASSWORD_RESET_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct PasswordBucket {
+    consecutive_failures: u32,
+    last_failure_at: Instant,
+    next_slot_at: Instant,
+    waiting: bool,
+}
+
+/// Per-source password attempt backoff, ported from Paseo's
+/// `PasswordAttemptLimiter`: the first three failures are free, later ones
+/// impose an exponential delay of 500 ms up to 5 s (reset after 60 s without
+/// a failure) and only one attempt per source waits at a time; another
+/// attempt for that source while it waits is throttled. The bucket map is
+/// bounded and evicts stale entries.
+#[derive(Debug, Default)]
+pub struct PasswordAttemptLimiter {
+    buckets: Mutex<HashMap<String, PasswordBucket>>,
+}
+
+enum BackoffGate {
+    Proceed,
+    Wait(Duration),
+    Throttled,
+}
+
+impl PasswordAttemptLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Verifies one password attempt for `source_key`, sleeping out a pending
+    /// backoff gate before checking. A concurrent attempt for the same source
+    /// while one is sleeping is throttled.
+    pub async fn attempt<F>(&self, source_key: &str, verify: F) -> PasswordAttemptResult
+    where
+        F: FnOnce() -> bool,
+    {
+        match self.enter_gate(source_key) {
+            BackoffGate::Throttled => return PasswordAttemptResult::Throttled,
+            BackoffGate::Wait(delay) => {
+                tokio::time::sleep(delay).await;
+                self.finish_wait(source_key);
+            }
+            BackoffGate::Proceed => {}
+        }
+        let ok = verify();
+        self.record_outcome(source_key, ok);
+        if ok {
+            PasswordAttemptResult::Correct
+        } else {
+            PasswordAttemptResult::Incorrect
+        }
+    }
+
+    /// Synchronous gate for an HTTP bearer check, where a pending backoff is
+    /// throttled rather than waited out.
+    pub fn attempt_sync<F>(&self, source_key: &str, verify: F) -> PasswordAttemptResult
+    where
+        F: FnOnce() -> bool,
+    {
+        let throttled = {
+            let mut buckets = self.lock();
+            let now = Instant::now();
+            expire_stale(&mut buckets, source_key, now);
+            buckets
+                .get(source_key)
+                .is_some_and(|bucket| bucket.waiting || bucket.next_slot_at > now)
+        };
+        if throttled {
+            return PasswordAttemptResult::Throttled;
+        }
+        let ok = verify();
+        self.record_outcome(source_key, ok);
+        if ok {
+            PasswordAttemptResult::Correct
+        } else {
+            PasswordAttemptResult::Incorrect
+        }
+    }
+
+    /// Forgets a source's failure streak after a correct password admitted it
+    /// by another path (an upgrade bearer).
+    pub fn reset(&self, source_key: &str) {
+        self.lock().remove(source_key);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PasswordBucket>> {
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn enter_gate(&self, source_key: &str) -> BackoffGate {
+        let mut buckets = self.lock();
+        let now = Instant::now();
+        expire_stale(&mut buckets, source_key, now);
+        let Some(bucket) = buckets.get_mut(source_key) else {
+            return BackoffGate::Proceed;
+        };
+        if bucket.waiting {
+            return BackoffGate::Throttled;
+        }
+        if bucket.next_slot_at > now {
+            bucket.waiting = true;
+            return BackoffGate::Wait(bucket.next_slot_at - now);
+        }
+        BackoffGate::Proceed
+    }
+
+    fn finish_wait(&self, source_key: &str) {
+        let mut buckets = self.lock();
+        if let Some(bucket) = buckets.get_mut(source_key) {
+            bucket.waiting = false;
+        }
+    }
+
+    fn record_outcome(&self, source_key: &str, ok: bool) {
+        let mut buckets = self.lock();
+        if ok {
+            buckets.remove(source_key);
+            return;
+        }
+        let now = Instant::now();
+        if !buckets.contains_key(source_key) && buckets.len() >= MAX_PASSWORD_BUCKETS {
+            evict_for_insert(&mut buckets, now);
+        }
+        let bucket = buckets
+            .entry(source_key.to_string())
+            .or_insert_with(|| PasswordBucket {
+                consecutive_failures: 0,
+                last_failure_at: now,
+                next_slot_at: now,
+                waiting: false,
+            });
+        if bucket.consecutive_failures > 0
+            && now.saturating_duration_since(bucket.last_failure_at) >= PASSWORD_RESET_WINDOW
+        {
+            bucket.consecutive_failures = 0;
+            bucket.next_slot_at = now;
+        }
+        bucket.consecutive_failures = bucket.consecutive_failures.saturating_add(1);
+        bucket.last_failure_at = now;
+        let backoff = password_backoff(bucket.consecutive_failures);
+        if !backoff.is_zero() {
+            let next = now + backoff;
+            if next > bucket.next_slot_at {
+                bucket.next_slot_at = next;
+            }
+        }
+    }
+}
+
+fn password_backoff(failures: u32) -> Duration {
+    if failures <= FREE_PASSWORD_FAILURES {
+        return Duration::ZERO;
+    }
+    let exponent = failures - FREE_PASSWORD_FAILURES - 1;
+    let factor = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    PASSWORD_BACKOFF_BASE
+        .saturating_mul(factor)
+        .min(PASSWORD_BACKOFF_MAX)
+}
+
+fn expire_stale(buckets: &mut HashMap<String, PasswordBucket>, source_key: &str, now: Instant) {
+    if buckets.get(source_key).is_some_and(|bucket| {
+        bucket.consecutive_failures > 0
+            && !bucket.waiting
+            && now.saturating_duration_since(bucket.last_failure_at) >= PASSWORD_RESET_WINDOW
+    }) {
+        buckets.remove(source_key);
+    }
+}
+
+fn evict_for_insert(buckets: &mut HashMap<String, PasswordBucket>, now: Instant) {
+    buckets.retain(|_, bucket| {
+        bucket.consecutive_failures == 0
+            || bucket.waiting
+            || now.saturating_duration_since(bucket.last_failure_at) < PASSWORD_RESET_WINDOW
+    });
+    while buckets.len() >= MAX_PASSWORD_BUCKETS {
+        let candidate = buckets
+            .iter()
+            .find(|(_, bucket)| !bucket.waiting)
+            .map(|(key, _)| key.clone())
+            .or_else(|| buckets.keys().next().cloned());
+        let Some(key) = candidate else {
+            break;
+        };
+        buckets.remove(&key);
+    }
+}
+
+/// The route a peer gets: loopback is local, everything else direct. IPv4
+/// addresses mapped into IPv6 normalise to IPv4 first.
+pub fn route_for(peer: SocketAddr) -> AccessRoute {
+    if canonical_ip(peer.ip()).is_loopback() {
+        AccessRoute::Local
+    } else {
+        AccessRoute::Direct
+    }
+}
+
+/// The password-attempt source key for a peer: its canonical IP.
+pub fn password_source_key(peer: SocketAddr) -> String {
+    format!("ip:{}", canonical_ip(peer.ip()))
+}
+
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
     }
 }
 
@@ -380,6 +660,75 @@ mod tests {
         drop(file);
         assert_eq!(read_credential(&path).as_deref(), Some(later.as_str()));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn routes_and_source_keys_normalize_mapped_addresses() {
+        let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let local6: SocketAddr = "[::1]:1".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:1".parse().unwrap();
+        let direct: SocketAddr = "10.0.0.5:1".parse().unwrap();
+        let mapped_direct: SocketAddr = "[::ffff:10.0.0.5]:1".parse().unwrap();
+        assert_eq!(route_for(local), AccessRoute::Local);
+        assert_eq!(route_for(local6), AccessRoute::Local);
+        assert_eq!(route_for(mapped), AccessRoute::Local);
+        assert_eq!(route_for(direct), AccessRoute::Direct);
+        assert_eq!(route_for(mapped_direct), AccessRoute::Direct);
+        assert_eq!(password_source_key(mapped), "ip:127.0.0.1");
+        assert_eq!(password_source_key(mapped_direct), "ip:10.0.0.5");
+        assert_eq!(
+            password_source_key("[2001:DB8::1]:1".parse().unwrap()),
+            "ip:2001:db8::1"
+        );
+    }
+
+    #[test]
+    fn the_limiter_backs_off_per_source_and_stays_bounded() {
+        let limiter = PasswordAttemptLimiter::new();
+        let fail = |source: &str| limiter.attempt_sync(source, || false);
+        for _ in 0..3 {
+            assert_eq!(fail("ip:a"), PasswordAttemptResult::Incorrect);
+        }
+        // Success clears the source's streak, so another four failures are
+        // free again before the gate trips on the next attempt.
+        assert_eq!(
+            limiter.attempt_sync("ip:a", || true),
+            PasswordAttemptResult::Correct
+        );
+        for _ in 0..4 {
+            assert_eq!(fail("ip:a"), PasswordAttemptResult::Incorrect);
+        }
+        assert_eq!(fail("ip:a"), PasswordAttemptResult::Throttled);
+        assert_eq!(fail("ip:b"), PasswordAttemptResult::Incorrect);
+        // The bucket map never grows past its bound.
+        for i in 0..(MAX_PASSWORD_BUCKETS + 64) {
+            fail(&format!("ip:{i}"));
+        }
+        assert!(limiter.lock().len() <= MAX_PASSWORD_BUCKETS);
+        assert_eq!(password_backoff(4), Duration::from_millis(500), "failure 4");
+        assert_eq!(password_backoff(5), Duration::from_millis(1000));
+        assert_eq!(password_backoff(9), Duration::from_millis(5000));
+    }
+
+    #[tokio::test]
+    async fn the_limiter_waits_its_backoff_and_throttles_concurrent_attempts() {
+        let limiter = std::sync::Arc::new(PasswordAttemptLimiter::new());
+        for _ in 0..4 {
+            assert_eq!(
+                limiter.attempt("ip:x", || false).await,
+                PasswordAttemptResult::Incorrect
+            );
+        }
+        let waiting = {
+            let limiter = limiter.clone();
+            tokio::spawn(async move { limiter.attempt("ip:x", || false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            limiter.attempt("ip:x", || true).await,
+            PasswordAttemptResult::Throttled
+        );
+        assert_eq!(waiting.await.unwrap(), PasswordAttemptResult::Incorrect);
     }
 
     #[test]

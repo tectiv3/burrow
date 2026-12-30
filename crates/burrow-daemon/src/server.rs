@@ -190,7 +190,14 @@ async fn upgrade(
                     "This daemon takes wss:// only",
                 ));
             }
-            let (response, said) = check_upgrade(&config, Some(primary_addr), request, response)?;
+            let (response, said) = check_upgrade(
+                &config,
+                &daemon.password_limiter,
+                Some(primary_addr),
+                Some(peer),
+                request,
+                response,
+            )?;
             header = said;
             Ok(response)
         };
@@ -242,7 +249,9 @@ fn refuse(status: StatusCode, body: &str) -> ErrorResponse {
 #[allow(clippy::result_large_err)] // the error type is tungstenite's
 fn check_upgrade(
     config: &Config,
+    limiter: &crate::auth::PasswordAttemptLimiter,
     local: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
     request: &Request,
     mut response: Response,
 ) -> Result<(Response, HeaderAuth), ErrorResponse> {
@@ -278,8 +287,21 @@ fn check_upgrade(
     let said = match (password, token) {
         (_, None) => HeaderAuth::None,
         (None, Some(_)) => HeaderAuth::Admitted,
-        (Some(password), Some(token)) if password.matches(&token) => HeaderAuth::Admitted,
-        (Some(_), Some(_)) => HeaderAuth::Refused,
+        (Some(password), Some(token)) => {
+            let source_key = peer
+                .map(crate::auth::password_source_key)
+                .unwrap_or_else(|| "direct".to_string());
+            match limiter.attempt_sync(&source_key, || password.matches(&token)) {
+                crate::auth::PasswordAttemptResult::Correct => HeaderAuth::Admitted,
+                crate::auth::PasswordAttemptResult::Incorrect => HeaderAuth::Refused,
+                crate::auth::PasswordAttemptResult::Throttled => {
+                    return Err(refuse(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many authentication attempts",
+                    ));
+                }
+            }
+        }
     };
     Ok((response, said))
 }

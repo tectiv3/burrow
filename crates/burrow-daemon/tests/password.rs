@@ -90,8 +90,13 @@ fn admitted(answer: &(Vec<Value>, Option<(u16, String)>)) -> bool {
     answer.1.is_none()
 }
 
-fn rejected(reason: &str) -> Value {
-    json!({"type": "hello.rejected", "reason": reason, "accepts": ["password"]})
+fn rejected(reason: &str, message: &str) -> Value {
+    json!({
+        "type": "hello.rejected",
+        "reason": reason,
+        "accepts": ["password"],
+        "message": message,
+    })
 }
 
 #[tokio::test]
@@ -112,18 +117,17 @@ async fn without_a_password_every_hello_is_let_in() {
 #[tokio::test]
 async fn with_a_password_a_hello_without_it_is_refused() {
     let running = daemon(Some("hunter2")).await;
-    // A client that reads the rejection gets it, then the close.
-    let mut ws = connect(&running, &[]).await;
-    send(&mut ws, hello(None, true)).await;
-    let (frames, close) = answer(&mut ws).await;
-    assert_eq!(frames, vec![rejected("password_required")]);
-    assert_eq!(close, Some((4401, "Password required".into())));
-    // One that does not, the close only.
-    let mut ws = connect(&running, &[]).await;
-    send(&mut ws, hello(None, false)).await;
-    let (frames, close) = answer(&mut ws).await;
-    assert!(frames.is_empty(), "{frames:?}");
-    assert_eq!(close, Some((4401, "Password required".into())));
+    // The modern rejection frame is sent unconditionally, then the close.
+    for rejection_frame in [true, false] {
+        let mut ws = connect(&running, &[]).await;
+        send(&mut ws, hello(None, rejection_frame)).await;
+        let (frames, close) = answer(&mut ws).await;
+        assert_eq!(
+            frames,
+            vec![rejected("password_required", "Host password required")]
+        );
+        assert_eq!(close, Some((4401, "Password required".into())));
+    }
     running.shutdown().await;
 }
 
@@ -151,7 +155,11 @@ async fn the_hello_gives_the_password_or_this_runs_local_credential() {
         match refusal {
             None => assert!(admitted(&got), "{auth}: {got:?}"),
             Some(reason) => {
-                assert_eq!(got.0, vec![rejected(reason)], "{auth}");
+                assert_eq!(
+                    got.0,
+                    vec![rejected(reason, "Incorrect password")],
+                    "{auth}"
+                );
                 assert_eq!(got.1, Some((4401, "Incorrect password".into())), "{auth}");
             }
         }

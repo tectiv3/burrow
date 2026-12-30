@@ -4,15 +4,19 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use burrow_protocol::codes;
-use burrow_protocol::server_info::ServerInfo;
+use burrow_protocol::server_info::{CurrentAccount, ServerInfo};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::access_store::{AccessStore, AccessStoreOpenError};
 use crate::agents::Agents;
 use crate::attachments::Attachments;
+use crate::auth::{Admission, AuthMethod, PasswordAttemptLimiter, PasswordAttemptResult};
+use crate::connections::ConnectionRegistry;
+use crate::device_auth::{DaemonKeypair, load_or_create_daemon_keypair};
 use crate::persist::{Persist, Writer};
 use crate::store::{Store, StoreEvent};
 
@@ -53,6 +57,9 @@ pub struct Config {
     /// The daemon password, when one is set: clients then give it, or this
     /// run's local credential ([`crate::auth`]). `None` lets every client in.
     pub password: Option<crate::auth::Password>,
+    /// Whether the password came from `PASEO_PASSWORD` (reported as
+    /// `server_info.passwordManagedByEnv`).
+    pub password_managed_by_env: bool,
     pub timing: Timing,
     /// Where Burrow's git worktrees go. Defaults to `<home>/worktrees`,
     /// or a temporary directory without a home.
@@ -145,6 +152,7 @@ impl Config {
             hostnames: Vec::new(),
             allowed_origins: Vec::new(),
             password: None,
+            password_managed_by_env: false,
             timing: Timing::for_tests(),
             worktrees_root: None,
             push_url: None,
@@ -259,6 +267,14 @@ pub struct Daemon {
     /// This run's local credential: a hello that carries it is let in as
     /// one with the password ([`crate::auth`]).
     pub local_credential: String,
+    /// Invite/account/credential ownership state.
+    pub access: AccessStore,
+    /// The daemon's stable Ed25519 challenge identity.
+    pub daemon_keypair: DaemonKeypair,
+    /// Live admitted connections, for revocation and policy eviction.
+    pub connections: Arc<ConnectionRegistry>,
+    /// Per-source password attempt backoff.
+    pub password_limiter: PasswordAttemptLimiter,
 }
 
 impl Daemon {
@@ -275,7 +291,9 @@ impl Daemon {
 
     /// A daemon whose state lives only in memory, whatever `config.home` says.
     pub fn new(config: Config) -> Arc<Self> {
-        Self::with_store(config, Store::new(), None)
+        let access = AccessStore::in_memory(SystemTime::now());
+        let keypair = DaemonKeypair::generate().expect("system random source for the daemon key");
+        Self::with_store(config, Store::new(), None, access, keypair)
     }
 
     /// A daemon backed by `config.home`, loading what was saved there.
@@ -284,10 +302,15 @@ impl Daemon {
         let Some(home) = config.home.clone() else {
             return Ok(Self::new(config));
         };
+        let access = AccessStore::open(&home, SystemTime::now()).map_err(|error| match error {
+            AccessStoreOpenError::Io(error) => error,
+            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+        })?;
+        let keypair = load_or_create_daemon_keypair(&home)?;
         let (persist, writer, mut loaded) = Persist::open(&home)?;
         let queues = std::mem::take(&mut loaded.queues);
         let store = Store::open(persist, loaded);
-        let daemon = Self::with_store(config, store, Some(writer));
+        let daemon = Self::with_store(config, store, Some(writer), access, keypair);
         // What waited for the agents when the daemon last stopped: back in
         // their inboxes before anything is admitted. Their pumps start with
         // the server.
@@ -298,7 +321,13 @@ impl Daemon {
         Ok(daemon)
     }
 
-    fn with_store(config: Config, mut store: Store, writer: Option<Writer>) -> Arc<Self> {
+    fn with_store(
+        config: Config,
+        mut store: Store,
+        writer: Option<Writer>,
+        access: AccessStore,
+        daemon_keypair: DaemonKeypair,
+    ) -> Arc<Self> {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         let attachments = Attachments::new(config.home.as_deref(), &config.server_id);
         let push_tokens = crate::push::Tokens::open(config.home.as_deref());
@@ -333,6 +362,10 @@ impl Daemon {
             checkout_locks: Mutex::default(),
             restart: tokio::sync::Notify::new(),
             local_credential: crate::auth::new_credential(),
+            access,
+            daemon_keypair,
+            connections: Arc::new(ConnectionRegistry::default()),
+            password_limiter: PasswordAttemptLimiter::new(),
         })
     }
 
@@ -368,13 +401,56 @@ impl Daemon {
         }
     }
 
+    pub fn daemon_public_key_b64(&self) -> &str {
+        self.daemon_keypair.public_key_b64()
+    }
+
     pub fn server_info(&self) -> ServerInfo {
+        let owner = self.access.account_summary("owner");
+        let current_account = match owner {
+            Some(summary) => {
+                CurrentAccount::new(summary.id, summary.label, summary.avatar_revision)
+            }
+            None => CurrentAccount::new("owner", "Owner", None),
+        };
         ServerInfo::new(
             self.config.server_id.clone(),
             self.config.hostname.clone(),
             &self.config.version,
         )
         .with_commit(BUILD_COMMIT)
+        .with_password_configured(self.config.password.is_some())
+        .with_password_managed_by_env(self.config.password_managed_by_env)
+        .with_local_credential_auth(false)
+        .with_current_account(current_account)
+        .with_current_credential_id(None)
+    }
+
+    /// The `server_info` for one admitted connection.
+    pub fn server_info_for(&self, admission: &Admission) -> ServerInfo {
+        self.server_info()
+            .with_local_credential_auth(admission.auth_method == AuthMethod::LocalCredential)
+            .with_current_account(CurrentAccount::new(
+                admission.account_id.clone(),
+                admission.account_label.clone(),
+                admission.avatar_revision.clone(),
+            ))
+            .with_current_credential_id(admission.credential_id.clone())
+    }
+
+    /// Checks a password attempt against the host password under the
+    /// per-source attempt limiter.
+    pub async fn verify_password(
+        &self,
+        source_key: &str,
+        candidate: &str,
+    ) -> PasswordAttemptResult {
+        let Some(password) = self.config.password.as_ref() else {
+            return PasswordAttemptResult::Correct;
+        };
+        self.password_limiter
+            .attempt(source_key, || password.matches(candidate))
+            .await
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
