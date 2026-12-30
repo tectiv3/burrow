@@ -141,6 +141,22 @@ pub(super) enum TrackedHold {
     NotRunning,
 }
 
+/// What queueing a tracked steer through Pi's bridge did with a send.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BridgeHold {
+    Pending,
+    Duplicate,
+    NotRunning,
+}
+
+/// Whether a confirmed bridge steer can be kept for its turn.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BridgeCommit {
+    Committed,
+    TurnChanged,
+    Gone,
+}
+
 /// What withdrawing a tracked steer found.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TrackedWithdraw {
@@ -1194,6 +1210,227 @@ impl AgentCell {
         sync(&waiting);
         self.changed.send_modify(|n| *n += 1);
         Ok(TrackedHold::Held)
+    }
+
+    /// Reserves `prompt.id` for a Pi bridge tracked steer while its
+    /// `steer_queue` request is in flight. Pending steers are not yet in
+    /// `waitingSteers`; a racing bridge event may still advance them.
+    pub(super) fn prepare_bridge_tracked_steer(
+        &self,
+        prompt: &Prompt<Body>,
+        fingerprint: u64,
+        sent_at: String,
+        attachments: Option<Vec<BTreeMap<String, Value>>>,
+    ) -> Result<BridgeHold, String> {
+        let mut run = self.run_lock();
+        if run.state.run.is_none() {
+            return Ok(BridgeHold::NotRunning);
+        }
+        let delivery = self.delivery();
+        match delivery.prompts.sent_before(&prompt.id) {
+            Some(sent) if sent != fingerprint => return Err(KEY_CONFLICT.into()),
+            Some(_) => return Ok(BridgeHold::Duplicate),
+            None => {}
+        }
+        if let Some(held) = delivery.inbox.get(&prompt.id) {
+            if held.body.fingerprint != fingerprint {
+                return Err(KEY_CONFLICT.into());
+            }
+            return Ok(BridgeHold::Duplicate);
+        }
+        if let Some(held) = (run.state.held_steers.iter()).find(|held| held.message_id == prompt.id)
+        {
+            if held
+                .prompt
+                .as_ref()
+                .is_some_and(|known| known.body.fingerprint != fingerprint)
+            {
+                return Err(KEY_CONFLICT.into());
+            }
+            return Ok(BridgeHold::Duplicate);
+        }
+        let turn_id = run
+            .state
+            .active_turn()
+            .expect("checked the run exists")
+            .to_string();
+        run.state.held_steers.push_back(HeldSteer::provider(
+            prompt.clone(),
+            turn_id,
+            sent_at,
+            attachments,
+        ));
+        Ok(BridgeHold::Pending)
+    }
+
+    /// Confirms a Pi bridge steer was queued: promotes it to `waitingSteers`
+    /// unless the turn changed under the request. A release/read event that
+    /// arrived while the request was in flight is kept.
+    pub(super) fn commit_bridge_tracked_steer(
+        &self,
+        message_id: &str,
+        fingerprint: u64,
+        sync: impl FnOnce(&[WaitingSteer]),
+    ) -> BridgeCommit {
+        let mut run = self.run_lock();
+        let Some(index) = (run.state.held_steers.iter())
+            .position(|held| held.reports_settlement && held.message_id == message_id)
+        else {
+            return BridgeCommit::Gone;
+        };
+        let state = run.state.held_steers[index].state;
+        if matches!(
+            state,
+            steering::SteerState::Pending | steering::SteerState::Released
+        ) {
+            let active = run.state.active_turn().map(str::to_string);
+            let turn = run.state.held_steers[index].turn_id.clone();
+            if active.as_deref() != Some(turn.as_str()) {
+                return BridgeCommit::TurnChanged;
+            }
+            if state == steering::SteerState::Pending {
+                run.state.held_steers[index].state = steering::SteerState::Held;
+            }
+        }
+        let mut delivery = self.delivery();
+        delivery.prompts.remember_send(message_id, fingerprint);
+        let keep_bound = matches!(
+            delivery.prompts.stand(message_id),
+            Some(Stand::Bound { .. } | Stand::Ended(_))
+        );
+        if !keep_bound {
+            delivery
+                .prompts
+                .set(message_id, Stand::Waiting { held: false });
+        }
+        let waiting = steering::waiting_steers(&run.state.held_steers);
+        drop(delivery);
+        sync(&waiting);
+        self.changed.send_modify(|n| *n += 1);
+        BridgeCommit::Committed
+    }
+
+    /// Drops an unconfirmed Pi bridge steer the bridge definitively refused
+    /// to queue (`queued: false`). Returns whether a pending steer was removed.
+    pub(super) fn abort_bridge_pending(&self, message_id: &str) -> bool {
+        let mut run = self.run_lock();
+        let Some(index) = (run.state.held_steers.iter()).position(|held| {
+            held.reports_settlement
+                && held.message_id == message_id
+                && held.state == steering::SteerState::Pending
+        }) else {
+            return false;
+        };
+        run.state.held_steers.remove(index);
+        true
+    }
+
+    /// Removes a bridge steer the bridge confirmed it withdrew after its
+    /// turn changed.
+    pub(super) fn discard_bridge_steer(&self, message_id: &str) {
+        let mut run = self.run_lock();
+        run.state
+            .held_steers
+            .retain(|held| !(held.reports_settlement && held.message_id == message_id));
+    }
+
+    /// Pi's bridge reported `steer_released`: the steer left its hold queue.
+    pub(super) fn release_provider_steer(
+        &self,
+        id: &str,
+        sync: impl FnOnce(&[WaitingSteer]),
+    ) -> bool {
+        let mut run = self.run_lock();
+        if !steering::provider_release(&mut run.state.held_steers, id) {
+            return false;
+        }
+        let waiting = steering::waiting_steers(&run.state.held_steers);
+        sync(&waiting);
+        self.changed.send_modify(|n| *n += 1);
+        true
+    }
+
+    /// Pi's bridge reported `submitted_user_entry`: settle the matching
+    /// bridge steer as read, recording its timeline row before clearing it
+    /// from `waitingSteers`.
+    pub(super) fn settle_provider_submitted(
+        &self,
+        steer_id: &str,
+        generation: u64,
+        record_row: impl FnOnce(Value, Option<String>),
+        sync: impl FnOnce(&[WaitingSteer]),
+    ) -> bool {
+        let mut run = self.run_lock();
+        let Some(steer) = steering::provider_submitted(&mut run.state.held_steers, steer_id) else {
+            return false;
+        };
+        let turn = run
+            .state
+            .active_turn()
+            .map(str::to_string)
+            .unwrap_or_else(|| steer.turn_id.clone());
+        record_row(steer.user_message.clone(), Some(turn.clone()));
+        self.bind_provider_steer(&steer.message_id, generation, &turn);
+        let waiting = steering::waiting_steers(&run.state.held_steers);
+        sync(&waiting);
+        self.changed.send_modify(|n| *n += 1);
+        true
+    }
+
+    /// A provider steer whose row is recorded stands bound to its turn.
+    pub(super) fn bind_provider_steer(&self, message_id: &str, generation: u64, turn_id: &str) {
+        let at = self.head();
+        let mut delivery = self.delivery();
+        delivery.receipts.remove(message_id);
+        delivery.joined.remove(message_id);
+        delivery.prompts.set(
+            message_id,
+            Stand::Bound {
+                turn: TurnKey {
+                    generation,
+                    turn_id: turn_id.to_string(),
+                },
+                how: How::Steered,
+                taken: Some(at),
+            },
+        );
+    }
+
+    /// Drops every waiting Pi bridge steer for a Stop/cancel, including one
+    /// already released to Pi, recording their undelivered rows. Returns
+    /// whether bridge state existed to clear.
+    pub(super) fn drop_unreleased_provider_steers(
+        &self,
+        record_undelivered: impl FnOnce(&[HeldSteer]),
+        sync: impl FnOnce(&[WaitingSteer]),
+    ) -> bool {
+        let mut run = self.run_lock();
+        let had = (run.state.held_steers.iter())
+            .any(|held| held.reports_settlement && held.state != steering::SteerState::Read);
+        if !had {
+            return false;
+        }
+        let mut dropped = Vec::new();
+        let mut kept = VecDeque::new();
+        for mut steer in run.state.held_steers.drain(..) {
+            if steer.reports_settlement && steer.state != steering::SteerState::Read {
+                steer.prompt = None;
+                self.end_tracked_steer(
+                    &steer.message_id,
+                    End::Undelivered {
+                        reason: steering::STEER_DROPPED.to_string(),
+                    },
+                );
+                dropped.push(steer);
+            } else {
+                kept.push_back(steer);
+            }
+        }
+        run.state.held_steers = kept;
+        let waiting = steering::waiting_steers(&run.state.held_steers);
+        record_undelivered(&dropped);
+        sync(&waiting);
+        true
     }
 
     /// Where a tracked steer stands now, without changing it, so the caller

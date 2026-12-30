@@ -35,6 +35,9 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(15);
 /// before crusteo gives up on the request, at 15 s, so it hears that the
 /// agent stopped.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long a Stop waits for Pi's bridge to acknowledge `steer_clear` before
+/// going on without it; the clear task itself keeps running.
+const STEER_CLEAR_ACK: Duration = Duration::from_millis(100);
 
 /// A running agent: the session's command channel and turn state.
 pub(super) struct Live {
@@ -558,7 +561,10 @@ impl TurnEnd {
 
 /// Releases a held steer on a successful turn, or drops the unreleased ones
 /// on any other end, recording undelivered rows and syncing `waitingSteers`
-/// before the turn's terminal state is published.
+/// before the turn's terminal state is published. Pi bridge steers are
+/// settled at the end too (a Stop/cancel already dropped them before this);
+/// the daemon only records their release/read state and never hands them to
+/// the inbox again.
 fn settle_tracked_steers(
     daemon: &Daemon,
     agent_id: &str,
@@ -568,11 +574,31 @@ fn settle_tracked_steers(
 ) {
     match state {
         RunGuard::Cell(_) => {
-            if successful {
-                if let Some(prompt) = super::steering::release_one(&mut state.held_steers) {
-                    live.cell.deliver_released_prompt(prompt);
-                }
-            } else {
+            if successful && let Some(prompt) = super::steering::release_one(&mut state.held_steers)
+            {
+                live.cell.deliver_released_prompt(prompt);
+            }
+            let provider = super::steering::settle_provider_on_end(&mut state.held_steers);
+            for held in &provider.dropped {
+                live.cell.end_tracked_steer(
+                    &held.message_id,
+                    End::Undelivered {
+                        reason: super::steering::STEER_DROPPED.to_string(),
+                    },
+                );
+            }
+            super::steering::record_undelivered(daemon, agent_id, &provider.dropped);
+            for held in &provider.read {
+                record(
+                    daemon,
+                    agent_id,
+                    Some(held.turn_id.clone()),
+                    held.user_message.clone(),
+                );
+                live.cell
+                    .bind_provider_steer(&held.message_id, live.generation, &held.turn_id);
+            }
+            if !successful {
                 let dropped = super::steering::take_unreleased(&mut state.held_steers);
                 for held in &dropped {
                     live.cell.end_tracked_steer(
@@ -808,12 +834,28 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
             crate::subagents::apply_provider_event(daemon, agent_id, event);
         }
         ProviderEvent::SteerReleased { id } => {
-            debug!(agent_id, steer_id = %id, "provider released a tracked steer");
+            let changed = live.cell.release_provider_steer(&id, |waiting| {
+                super::steering::sync_waiting_steers(daemon, agent_id, waiting)
+            });
+            debug!(agent_id, steer_id = %id, changed, "provider released a tracked steer");
         }
         ProviderEvent::SubmittedUserEntry { entry } => {
+            let steer_id = entry["steerId"]
+                .as_str()
+                .or_else(|| entry["providerMessageId"].as_str());
+            let matched = steer_id.is_some_and(|steer_id| {
+                live.cell.settle_provider_submitted(
+                    steer_id,
+                    live.generation,
+                    |row, turn| record(daemon, agent_id, turn, row),
+                    |waiting| super::steering::sync_waiting_steers(daemon, agent_id, waiting),
+                )
+            });
             debug!(
                 agent_id,
                 entry_id = ?entry["id"],
+                steer_id = ?steer_id,
+                matched,
                 "provider stored a submitted user entry"
             );
         }
@@ -1291,6 +1333,24 @@ pub(super) async fn interrupt_turn(
         }
         waited
     };
+    // Pi's bridge holds tracked steers in the extension; clear them for a
+    // Stop/cancel and drop the unreleased ones here, before the turn's end
+    // can race a late bridge event into a duplicate row. The bridge clear
+    // is fire-and-forget so a hung Pi cannot delay the Stop.
+    if live.info.id == "pi"
+        && let Some(control) = live.control.clone()
+    {
+        let had = live.cell.drop_unreleased_provider_steers(
+            |dropped| super::steering::record_undelivered(daemon, agent_id, dropped),
+            |waiting| super::steering::sync_waiting_steers(daemon, agent_id, waiting),
+        );
+        if had {
+            let clear = tokio::spawn(async move {
+                let _ = control.steer_clear().await;
+            });
+            let _ = tokio::time::timeout(STEER_CLEAR_ACK, clear).await;
+        }
+    }
     // By the adapter's name for it, so a CLI that has moved on to another
     // turn by the time it reads this leaves that one alone. A turn already
     // asked to end (a replacement is waiting for it, and now a Stop came)

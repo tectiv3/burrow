@@ -737,6 +737,9 @@ async fn withdraw_steer(
                 agents::SteerWithdrawOutcome::NotFound => {
                     (false, Some(SteerWithdrawReason::NotFound), None)
                 }
+                agents::SteerWithdrawOutcome::Error(message) => {
+                    (false, Some(SteerWithdrawReason::Error), Some(message))
+                }
             }
         }
     };

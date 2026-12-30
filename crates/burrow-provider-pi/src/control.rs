@@ -148,9 +148,15 @@ impl BridgeEvent {
                 reason: value["reason"].as_str().map(str::to_string),
                 tree_entries: items("treeEntries"),
             },
-            Some("submitted_user_entry") => Self::SubmittedUserEntry {
-                entry: value["entry"].clone(),
-            },
+            Some("submitted_user_entry") => {
+                let mut entry = value["entry"].clone();
+                if entry["steerId"].is_null()
+                    && let Some(steer_id) = value["steerId"].as_str()
+                {
+                    entry["steerId"] = steer_id.into();
+                }
+                Self::SubmittedUserEntry { entry }
+            }
             Some("background_work") => Self::BackgroundWork {
                 items: items("items"),
             },
@@ -335,7 +341,9 @@ impl PiControlClient {
                 self.timeouts.request,
             )
             .await?;
-        Ok(raw["queued"].as_bool().unwrap_or(false))
+        raw["queued"].as_bool().ok_or_else(|| {
+            ControlError::Other("Pi steer queue returned an unrecognised result".into())
+        })
     }
 
     pub async fn steer_withdraw(&self, id: &str) -> Result<bool, ControlError> {
@@ -345,14 +353,18 @@ impl PiControlClient {
                 self.timeouts.request,
             )
             .await?;
-        Ok(raw["withdrawn"].as_bool().unwrap_or(false))
+        raw["withdrawn"].as_bool().ok_or_else(|| {
+            ControlError::Other("Pi steer withdraw returned an unrecognised result".into())
+        })
     }
 
     pub async fn steer_clear(&self) -> Result<bool, ControlError> {
         let raw = self
             .request(json!({"op": "steer_clear"}), self.timeouts.request)
             .await?;
-        Ok(raw["cleared"].as_bool().unwrap_or(false))
+        raw["cleared"].as_bool().ok_or_else(|| {
+            ControlError::Other("Pi steer clear returned an unrecognised result".into())
+        })
     }
 
     pub async fn capture_entries(&self, reason: &str) -> Result<Vec<Value>, ControlError> {

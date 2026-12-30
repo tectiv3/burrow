@@ -72,6 +72,54 @@ function toCapturedUserEntry(entry) {
   };
 }
 
+// Pi builds a fresh user message object from sendUserMessage and exposes no
+// source at message_end, so a released steer's text carries an invisible
+// marker until message_start strips it before the model, wire or persistence
+// sees it. The marker carries a random per-release nonce rather than the
+// steer id, so ordinary user text that looks like a marker is left alone.
+const STEER_MARKER_START = "\u2063burrow-steer:";
+const STEER_MARKER_END = "\u2063";
+// Bound unconsumed markers when Pi never starts a released message.
+const MAX_STEER_MARKERS = 256;
+const steerMarkers = new Map();
+
+function mintSteerText(text, id) {
+  const nonce = randomBytes(16).toString("hex");
+  if (steerMarkers.size >= MAX_STEER_MARKERS) {
+    const oldest = steerMarkers.keys().next().value;
+    steerMarkers.delete(oldest);
+  }
+  steerMarkers.set(nonce, id);
+  return `${STEER_MARKER_START}${nonce}${STEER_MARKER_END}${text}`;
+}
+
+function takeSteerMarker(message) {
+  if (message?.role !== "user" || !Array.isArray(message.content)) {
+    return null;
+  }
+  for (const part of message.content) {
+    if (part?.type !== "text" || typeof part.text !== "string") {
+      continue;
+    }
+    if (!part.text.startsWith(STEER_MARKER_START)) {
+      continue;
+    }
+    const end = part.text.indexOf(STEER_MARKER_END, STEER_MARKER_START.length);
+    if (end < 0) {
+      continue;
+    }
+    const nonce = part.text.slice(STEER_MARKER_START.length, end);
+    const id = steerMarkers.get(nonce);
+    if (id === undefined) {
+      continue;
+    }
+    steerMarkers.delete(nonce);
+    part.text = part.text.slice(end + STEER_MARKER_END.length);
+    return id;
+  }
+  return null;
+}
+
 function toCapturedUserEntries(entries) {
   return entries
     .filter((entry) => entry.type === "message" && entry.message?.role === "user")
@@ -745,6 +793,7 @@ function ensureControlServer(pi) {
 // One per step, like Pi's default steering mode, so the rest can still be taken back.
 export default function paseoIntegration(pi) {
   const submittedUserMessages = [];
+  let submittedSteerIds = new WeakMap();
 
   async function releaseSteer(ctx) {
     const steer = heldSteers.shift();
@@ -752,10 +801,11 @@ export default function paseoIntegration(pi) {
       return;
     }
     emitControlEvent({ type: "steer_released", id: steer.id });
+    const text = mintSteerText(steer.text, steer.id);
     pi.sendUserMessage(
       steer.images.length > 0
-        ? [{ type: "text", text: steer.text }, ...steer.images]
-        : steer.text,
+        ? [{ type: "text", text }, ...steer.images]
+        : text,
       { deliverAs: "steer" },
     );
     // Pi queues it after running input handlers and reads the queue once this hook returns.
@@ -769,7 +819,8 @@ export default function paseoIntegration(pi) {
     piControlContext = ctx;
     const entries = ctx.sessionManager.getEntries();
     for (let index = 0; index < submittedUserMessages.length; index += 1) {
-      const message = submittedUserMessages[index];
+      const submitted = submittedUserMessages[index];
+      const message = submitted.message;
       // Pi assigns the entry ID after message_end, then persists this same message object.
       // Reference equality preserves the exact association even when another extension edits it.
       const entry = entries.find(
@@ -780,9 +831,13 @@ export default function paseoIntegration(pi) {
       }
       submittedUserMessages.splice(index, 1);
       index -= 1;
+      const captured = toCapturedUserEntry(entry);
+      if (submitted.steerId) {
+        captured.steerId = submitted.steerId;
+      }
       emitControlEvent({
         type: "submitted_user_entry",
-        entry: toCapturedUserEntry(entry),
+        entry: captured,
       });
     }
   }
@@ -802,6 +857,8 @@ export default function paseoIntegration(pi) {
     detachBgRun();
     heldSteers.length = 0;
     submittedUserMessages.length = 0;
+    submittedSteerIds = new WeakMap();
+    steerMarkers.clear();
     piControlContext = undefined;
     stopControlServer();
   });
@@ -814,12 +871,29 @@ export default function paseoIntegration(pi) {
 
   pi.on("message_end", async (event) => {
     if (event.message?.role === "user") {
-      submittedUserMessages.push(event.message);
+      let steerId = submittedSteerIds.get(event.message) ?? null;
+      if (steerId === null) {
+        // Fallback for a Pi that skips message_start: strip before persistence.
+        steerId = takeSteerMarker(event.message);
+        if (steerId !== null) {
+          submittedSteerIds.set(event.message, steerId);
+        }
+      }
+      submittedUserMessages.push({
+        message: event.message,
+        steerId,
+      });
     }
   });
 
   pi.on("message_start", async (event, ctx) => {
     piControlContext = ctx;
+    if (event.message?.role === "user") {
+      const steerId = takeSteerMarker(event.message);
+      if (steerId !== null) {
+        submittedSteerIds.set(event.message, steerId);
+      }
+    }
     if (event.message?.role === "assistant") {
       emitSubmittedUserEntries(ctx);
     }
