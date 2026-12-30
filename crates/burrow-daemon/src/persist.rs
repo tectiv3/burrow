@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use burrow_protocol::directory::{AgentSnapshot, WorktreeStat};
 use burrow_protocol::labels::LabelDefinition;
+use burrow_protocol::metrics::AgentMetric;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
@@ -78,6 +79,15 @@ pub struct AgentRecord {
 struct TimelineHeader {
     format: u32,
     epoch: String,
+}
+
+/// One append-only update to a timeline row's turn metrics, kept beside the
+/// timeline so stamping a completed turn never rewrites the whole JSONL.
+#[derive(Debug, Serialize, Deserialize)]
+struct StampRecord {
+    epoch: String,
+    seq: u64,
+    metrics: Vec<AgentMetric>,
 }
 
 const QUEUE_FORMAT: u32 = 1;
@@ -208,6 +218,12 @@ enum Op {
         agent_id: String,
         rows: Vec<Row>,
     },
+    StampRow {
+        agent_id: String,
+        epoch: String,
+        seq: u64,
+        metrics: Vec<AgentMetric>,
+    },
     NewTimeline {
         agent_id: String,
         epoch: String,
@@ -317,12 +333,19 @@ pub struct Loaded {
 
 impl Persist {
     pub fn open(home: &Path) -> io::Result<(Persist, Writer, Loaded)> {
-        for folder in ["agents", "timelines", "queues", "workspace-stats", "subagents"] {
+        for folder in [
+            "agents",
+            "timelines",
+            "queues",
+            "workspace-stats",
+            "subagents",
+        ] {
             burrow_provider::owner_only::folder(&home.join(folder))?;
         }
         let documents = read_subagent_documents(home)?;
         reconcile_subagent_timelines(home, &documents)?;
         recover_timelines(home)?;
+        recover_stamps(home)?;
         let loaded = load(home)?;
         let (tx, rx) = mpsc::channel();
         let persist = Persist {
@@ -389,6 +412,16 @@ impl Persist {
         self.send(Op::Rows {
             agent_id: agent_id.into(),
             rows,
+        });
+    }
+
+    /// Records completed-turn metrics for one timeline row.
+    pub fn stamp_row(&self, agent_id: &str, epoch: &str, seq: u64, metrics: Vec<AgentMetric>) {
+        self.send(Op::StampRow {
+            agent_id: agent_id.into(),
+            epoch: epoch.into(),
+            seq,
+            metrics,
         });
     }
 
@@ -488,6 +521,128 @@ fn timeline_path(home: &Path, agent_id: &str) -> PathBuf {
         .join(format!("{}.jsonl", file_safe(agent_id)))
 }
 
+fn stamps_path(home: &Path, agent_id: &str) -> PathBuf {
+    home.join("timelines")
+        .join(format!("{}.metrics", file_safe(agent_id)))
+}
+
+fn stamp_key(agent_id: &str) -> String {
+    format!("metrics/{}", file_safe(agent_id))
+}
+
+/// The sidecar beside a timeline file (`a1.jsonl` -> `a1.metrics`).
+fn stamps_for_timeline(path: &Path) -> PathBuf {
+    path.with_extension("metrics")
+}
+
+fn read_stamps(path: &Path) -> io::Result<Vec<StampRecord>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut records = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<StampRecord>(line) {
+            Ok(record) => records.push(record),
+            Err(err) => {
+                warn!(path = %path.display(), %err, "ignoring a damaged metrics tail");
+                break;
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn apply_stamps(path: &Path, epoch: &str, rows: &mut [Row]) -> io::Result<()> {
+    let records = read_stamps(&stamps_for_timeline(path))?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut latest: BTreeMap<u64, Vec<AgentMetric>> = BTreeMap::new();
+    for record in records {
+        if record.epoch == epoch {
+            latest.insert(record.seq, record.metrics);
+        }
+    }
+    for row in rows {
+        if let Some(metrics) = latest.remove(&row.seq) {
+            row.turn_metrics = Some(metrics);
+        }
+    }
+    Ok(())
+}
+
+fn migrate_stamps(path: &Path, old_epoch: &str, new_epoch: &str, max_seq: u64) -> io::Result<()> {
+    let stamp_path = stamps_for_timeline(path);
+    let records = read_stamps(&stamp_path)?;
+    let mut latest: BTreeMap<u64, Vec<AgentMetric>> = BTreeMap::new();
+    for record in records {
+        if record.epoch == old_epoch && record.seq <= max_seq {
+            latest.insert(record.seq, record.metrics);
+        }
+    }
+    if latest.is_empty() {
+        return remove_file(&stamp_path);
+    }
+    let mut bytes = Vec::new();
+    for (seq, metrics) in latest {
+        let record = StampRecord {
+            epoch: new_epoch.into(),
+            seq,
+            metrics,
+        };
+        serde_json::to_writer(&mut bytes, &record).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+    }
+    write_atomic(&stamp_path, &bytes, SAVE_PATIENCE)
+}
+
+/// Truncates a sidecar left with a torn last line so the next append lands
+/// after clean records; the valid prefix is kept byte for byte.
+fn recover_stamps(home: &Path) -> io::Result<()> {
+    let dir = home.join("timelines");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("metrics") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warn!(path = %path.display(), %err, "could not read a metrics sidecar");
+                continue;
+            }
+        };
+        let mut good = 0;
+        for end in bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1))
+        {
+            let line = &bytes[good..end - 1];
+            if line.is_empty() || serde_json::from_slice::<StampRecord>(line).is_ok() {
+                good = end;
+            } else {
+                break;
+            }
+        }
+        if good < bytes.len() {
+            warn!(path = %path.display(), "cutting off a damaged metrics tail");
+            let _ = truncate(&path, good as u64);
+        }
+    }
+    Ok(())
+}
+
 fn agent_path(home: &Path, agent_id: &str) -> PathBuf {
     home.join("agents")
         .join(format!("{}.json", file_safe(agent_id)))
@@ -529,6 +684,9 @@ fn subagent_key(parent_agent_id: &str, subagent_id: &str) -> String {
 /// The timeline file a row-store key names: agent ids are plain keys, child
 /// timelines live under `subagent/<parent>/<child>`.
 fn append_path(home: &Path, key: &str) -> PathBuf {
+    if let Some(agent_id) = key.strip_prefix("metrics/") {
+        return stamps_path(home, agent_id);
+    }
     if let Some(rest) = key.strip_prefix("subagent/")
         && let Some((parent, child)) = rest.split_once('/')
     {
@@ -538,7 +696,7 @@ fn append_path(home: &Path, key: &str) -> PathBuf {
 }
 
 fn read_timeline_at(path: &Path) -> io::Result<Option<(String, Vec<Row>)>> {
-    let Some(read) = read_timeline(path)? else {
+    let Some(mut read) = read_timeline(path)? else {
         return Ok(None);
     };
     if !read.rest.is_empty() {
@@ -547,6 +705,7 @@ fn read_timeline_at(path: &Path) -> io::Result<Option<(String, Vec<Row>)>> {
             "timeline has a damaged tail; it is recovered when the home is opened for writing"
         );
     }
+    apply_stamps(path, &read.epoch, &mut read.rows)?;
     Ok(Some((read.epoch, read.rows)))
 }
 
@@ -563,12 +722,19 @@ fn recover_timeline_at(path: &Path) -> io::Result<()> {
     // saved history) would skip the new ones.
     let aside = aside_path(path, "damaged");
     let fresh = crate::ids::generation();
+    let max_seq = read.rows.last().map_or(0, |row| row.seq);
+    let old_epoch = read.epoch.clone();
     let cut = fs::write(&aside, &read.rest).and_then(|()| start_epoch(path, &fresh, &read.kept));
     match cut {
-        Ok(()) => warn!(
-            path = %path.display(), aside = %aside.display(),
-            "cut off the damaged rest of a timeline and kept it aside"
-        ),
+        Ok(()) => {
+            if let Err(err) = migrate_stamps(path, &old_epoch, &fresh, max_seq) {
+                warn!(path = %path.display(), %err, "could not move metrics to the new epoch");
+            }
+            warn!(
+                path = %path.display(), aside = %aside.display(),
+                "cut off the damaged rest of a timeline and kept it aside"
+            );
+        }
         Err(err) => warn!(
             path = %path.display(), %err,
             "the damaged rest of a timeline could not be cut off"
@@ -1193,6 +1359,9 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
             Op::NewTimeline { agent_id, epoch } => {
                 open.remove(&agent_id);
                 unappended.remove(&agent_id);
+                let stamp_key = stamp_key(&agent_id);
+                open.remove(&stamp_key);
+                unappended.remove(&stamp_key);
                 let path = timeline_path(&home, &agent_id);
                 let header = TimelineHeader {
                     format: TIMELINE_FORMAT,
@@ -1201,6 +1370,7 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                 // The store starts one over only when it could not read what
                 // is there, which may still be a conversation.
                 let written = keep_aside(&path)
+                    .and_then(|()| remove_file(&stamps_path(&home, &agent_id)))
                     .and_then(|()| serde_json::to_vec(&header).map_err(io::Error::other))
                     .and_then(|mut line| {
                         line.push(b'\n');
@@ -1212,9 +1382,29 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                 append_rows(&home, &mut open, &mut unappended, &agent_id, &rows),
                 true,
             ),
+            Op::StampRow {
+                agent_id,
+                epoch,
+                seq,
+                metrics,
+            } => (
+                stamp_row(
+                    &home,
+                    &mut open,
+                    &mut unappended,
+                    &agent_id,
+                    &epoch,
+                    seq,
+                    &metrics,
+                ),
+                true,
+            ),
             Op::DeleteAgent(agent_id) => {
                 open.remove(&agent_id);
                 unappended.remove(&agent_id);
+                let stamp_key = stamp_key(&agent_id);
+                open.remove(&stamp_key);
+                unappended.remove(&stamp_key);
                 let path = agent_path(&home, &agent_id);
                 let queue = queue_path(&home, &agent_id);
                 // A deleted agent's failed save must not bring it back.
@@ -1223,6 +1413,7 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                 unremoved.remove(&queue);
                 let removed = remove_file(&path)
                     .and(remove_file(&timeline_path(&home, &agent_id)))
+                    .and(remove_file(&stamps_path(&home, &agent_id)))
                     .and(remove_file(&queue));
                 (removed, false)
             }
@@ -1415,6 +1606,28 @@ fn keep_aside(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Appends a turn's metrics to the timeline's sidecar. The timeline file
+/// itself is never rewritten, so a damaged tail is left for recovery.
+fn stamp_row(
+    home: &Path,
+    open: &mut HashMap<String, File>,
+    unappended: &mut Unappended,
+    agent_id: &str,
+    epoch: &str,
+    seq: u64,
+    metrics: &[AgentMetric],
+) -> io::Result<()> {
+    let key = stamp_key(agent_id);
+    let record = StampRecord {
+        epoch: epoch.into(),
+        seq,
+        metrics: metrics.to_vec(),
+    };
+    let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    line.push(b'\n');
+    append(home, open, unappended, &key, line)
+}
+
 fn append_rows(
     home: &Path,
     open: &mut HashMap<String, File>,
@@ -1473,7 +1686,12 @@ fn append(
             {
                 burrow_provider::owner_only::folder(parent)?;
             }
-            let file = OpenOptions::new().append(true).open(&path)?;
+            let mut options = OpenOptions::new();
+            options.append(true);
+            if agent_id.starts_with("metrics/") {
+                options.create(true);
+            }
+            let file = options.open(&path)?;
             open.insert(agent_id.to_string(), file);
         }
         let file = open.get_mut(agent_id).expect("inserted above");
@@ -1506,6 +1724,7 @@ mod tests {
             item: json!({"type": "assistant_message", "text": seq.to_string()}),
             turn_id: Some("t1".into()),
             timestamp: "2026-01-01T00:00:00.000Z".into(),
+            turn_metrics: None,
         }
     }
 
@@ -2095,6 +2314,234 @@ mod tests {
         assert!(!orphan.exists());
         assert!(!aside.exists());
         assert!(!orphan_parent.parent().unwrap().exists());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    fn speed_metrics() -> Vec<AgentMetric> {
+        vec![burrow_protocol::metrics::AgentMetric {
+            label: "Speed".into(),
+            value: "~100 tok/s".into(),
+            tone: None,
+        }]
+    }
+
+    #[test]
+    fn stamping_a_row_appends_a_sidecar_without_rewriting_the_timeline() {
+        let home = scratch();
+        let (persist, writer, _) = Persist::open(&home).unwrap();
+        persist.new_timeline("a1", "epoch-1");
+        persist.rows("a1", vec![row(1), row(2)]);
+        persist.flush().unwrap();
+        let timeline = timeline_path(&home, "a1");
+        let before = fs::read(&timeline).unwrap();
+        let metrics = speed_metrics();
+        persist.stamp_row("a1", "epoch-1", 2, metrics.clone());
+        persist.flush().unwrap();
+        writer.close().unwrap();
+        assert_eq!(fs::read(&timeline).unwrap(), before, "timeline rewritten");
+        assert!(stamps_path(&home, "a1").exists());
+
+        let (persist, writer, _loaded) = Persist::open(&home).unwrap();
+        let rows = persist.load_timeline("a1").unwrap().unwrap().1;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].turn_metrics.is_none());
+        assert_eq!(rows[1].turn_metrics.as_deref(), Some(metrics.as_slice()));
+        writer.close().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_failed_stamp_is_retried_on_flush() {
+        let home = scratch();
+        let (persist, writer, _) = Persist::open(&home).unwrap();
+        persist.new_timeline("a1", "epoch-1");
+        persist.rows("a1", vec![row(1), row(2)]);
+        persist.flush().unwrap();
+        let blocker = stamps_path(&home, "a1");
+        fs::create_dir(&blocker).unwrap();
+        let metrics = speed_metrics();
+        persist.stamp_row("a1", "epoch-1", 2, metrics.clone());
+        assert!(persist.flush().is_err(), "the stamp did not fail");
+        fs::remove_dir(&blocker).unwrap();
+        persist.flush().unwrap();
+        writer.close().unwrap();
+        let (persist, writer, _loaded) = Persist::open(&home).unwrap();
+        let rows = persist.load_timeline("a1").unwrap().unwrap().1;
+        assert_eq!(rows[1].turn_metrics.as_deref(), Some(metrics.as_slice()));
+        writer.close().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn stamping_keeps_a_damaged_tail_for_recovery_and_migrates_stamps() {
+        let home = home_with_a_timeline();
+        let (persist, writer, _) = Persist::open(&home).unwrap();
+        let torn = b"{\"seq\":4,\"prov";
+        append_raw(&home, torn);
+        let timeline = timeline_path(&home, "a1");
+        let before = fs::read(&timeline).unwrap();
+        let metrics = speed_metrics();
+        persist.stamp_row("a1", "epoch-1", 2, metrics.clone());
+        persist.flush().unwrap();
+        assert_eq!(
+            fs::read(&timeline).unwrap(),
+            before,
+            "stamping touched the damaged timeline"
+        );
+        writer.close().unwrap();
+
+        let (persist, writer, _loaded) = Persist::open(&home).unwrap();
+        let (epoch, rows) = persist.load_timeline("a1").unwrap().unwrap();
+        assert_ne!(epoch, "epoch-1", "the torn tail starts a new epoch");
+        assert_eq!(seqs(&rows), [1, 2, 3]);
+        assert_eq!(rows[1].turn_metrics.as_deref(), Some(metrics.as_slice()));
+        let kept = asides(&home, "damaged");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read(&kept[0]).unwrap(), torn);
+        writer.close().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_retried_stamp_cuts_off_the_partial_write_before_appending() {
+        let home = home_with_a_timeline();
+        let metrics = speed_metrics();
+        let stamp_path = stamps_path(&home, "a1");
+        let first = StampRecord {
+            epoch: "epoch-1".into(),
+            seq: 1,
+            metrics: metrics.clone(),
+        };
+        let mut valid = serde_json::to_vec(&first).unwrap();
+        valid.push(b'\n');
+        fs::write(&stamp_path, &valid).unwrap();
+        let good = valid.len() as u64;
+        let mut file = OpenOptions::new().append(true).open(&stamp_path).unwrap();
+        file.write_all(b"{\"epoch\":\"epoch-1\",\"seq\":2,\"met")
+            .unwrap();
+        drop(file);
+
+        let second = StampRecord {
+            epoch: "epoch-1".into(),
+            seq: 2,
+            metrics: metrics.clone(),
+        };
+        let mut held = serde_json::to_vec(&second).unwrap();
+        held.push(b'\n');
+        let mut open = HashMap::new();
+        let mut unappended = Unappended::from([("metrics/a1".to_string(), (Some(good), held))]);
+        stamp_row(
+            &home,
+            &mut open,
+            &mut unappended,
+            "a1",
+            "epoch-1",
+            3,
+            &metrics,
+        )
+        .unwrap();
+        assert!(unappended.is_empty());
+        drop(open);
+
+        let records: Vec<StampRecord> = (fs::read(&stamp_path).unwrap())
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(
+            records.iter().map(|record| record.seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn opening_a_home_cuts_off_a_damaged_metrics_tail() {
+        let home = home_with_a_timeline();
+        let metrics = speed_metrics();
+        let stamp_path = stamps_path(&home, "a1");
+        let record = StampRecord {
+            epoch: "epoch-1".into(),
+            seq: 2,
+            metrics: metrics.clone(),
+        };
+        let mut valid = serde_json::to_vec(&record).unwrap();
+        valid.push(b'\n');
+        let mut damaged = valid.clone();
+        damaged.extend_from_slice(b"{\"epoch\":\"epoch-1\",\"seq\":3,\"met");
+        fs::write(&stamp_path, &damaged).unwrap();
+
+        let (persist, writer, _loaded) = Persist::open(&home).unwrap();
+        assert_eq!(fs::read(&stamp_path).unwrap(), valid);
+        let rows = persist.load_timeline("a1").unwrap().unwrap().1;
+        assert_eq!(rows[1].turn_metrics.as_deref(), Some(metrics.as_slice()));
+
+        persist.stamp_row("a1", "epoch-1", 3, metrics.clone());
+        persist.flush().unwrap();
+        writer.close().unwrap();
+        let records: Vec<StampRecord> = (fs::read(&stamp_path).unwrap())
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(
+            records.iter().map(|record| record.seq).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    #[test]
+    fn stamps_from_another_epoch_do_not_apply_or_migrate() {
+        let home = home_with_a_timeline();
+        let good = speed_metrics();
+        let wrong = vec![AgentMetric {
+            label: "Wrong".into(),
+            value: "1".into(),
+            tone: None,
+        }];
+        let record = |epoch: &str, seq: u64, metrics: &[AgentMetric]| {
+            let mut line = serde_json::to_vec(&StampRecord {
+                epoch: epoch.into(),
+                seq,
+                metrics: metrics.to_vec(),
+            })
+            .unwrap();
+            line.push(b'\n');
+            line
+        };
+        let path = stamps_path(&home, "a1");
+        fs::write(
+            &path,
+            [
+                record("epoch-1", 2, &good),
+                record("epoch-2", 2, &wrong),
+                record("epoch-2", 3, &wrong),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        let (persist, writer, _loaded) = Persist::open(&home).unwrap();
+        let (epoch, rows) = persist.load_timeline("a1").unwrap().unwrap();
+        assert_eq!(epoch, "epoch-1");
+        assert_eq!(rows[1].turn_metrics.as_deref(), Some(good.as_slice()));
+        assert!(rows[2].turn_metrics.is_none());
+
+        fs::write(
+            &path,
+            [record("epoch-2", 2, &wrong), record("epoch-1", 2, &good)].concat(),
+        )
+        .unwrap();
+        migrate_stamps(&timeline_path(&home, "a1"), "epoch-1", "epoch-3", 3).unwrap();
+        let migrated: Vec<StampRecord> = (fs::read(&path).unwrap())
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].epoch, "epoch-3");
+        assert_eq!(migrated[0].seq, 2);
+        assert_eq!(migrated[0].metrics, good);
+        writer.close().unwrap();
         fs::remove_dir_all(&home).unwrap();
     }
 

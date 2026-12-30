@@ -15,12 +15,14 @@
 //! assistant frame, and finishes on its `tool_result`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+use crate::metrics::{ClaudeRequestSpeedMeter, ClaudeResultMeter};
 use crate::process::{Output, Submitted, WriteOutcome};
 use crate::tools;
 
@@ -196,6 +198,12 @@ pub struct Session<L: Launcher> {
     /// the turn it belongs to (Claude's `rate_limit_event` rejected, an
     /// assistant error).
     pending_error: Option<(String, String)>,
+    result_meter: ClaudeResultMeter,
+    request_speed: ClaudeRequestSpeedMeter,
+    runtime_model: Option<String>,
+    /// Wall-clock milliseconds for request timing; tests inject a scripted
+    /// clock so replay transcripts are deterministic.
+    clock: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
 
 /// Where a message is in the CLI's queue. A turn's prompt the CLI has
@@ -253,7 +261,21 @@ impl<L: Launcher> Session<L> {
             unnotified: HashSet::new(),
             wakes: false,
             pending_error: None,
+            result_meter: ClaudeResultMeter::default(),
+            request_speed: ClaudeRequestSpeedMeter::default(),
+            runtime_model: None,
+            clock: Arc::new(now_ms),
         }
+    }
+
+    /// A session whose wall-clock readings come from `clock`.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
     }
 
     /// Where a failed sign-in says to sign in.
@@ -337,6 +359,7 @@ impl<L: Launcher> Session<L> {
         let transport = self
             .launcher
             .launch(self.session_id.as_deref(), &self.settings)?;
+        self.result_meter.query_started();
         self.transport = Some(transport);
         self.initialized = false;
         self.started_on_init = None;
@@ -422,6 +445,7 @@ impl<L: Launcher> Session<L> {
     fn on_exit(&mut self, stderr: String) {
         let detail = stderr.trim().lines().last().unwrap_or_default().to_string();
         if self.turn.is_some() {
+            self.request_speed.reset();
             self.cancel_tools("failed");
             let turn = self.turn_id();
             self.turn = None;
@@ -500,6 +524,7 @@ impl<L: Launcher> Session<L> {
                 if !self.ensure_process() {
                     return;
                 }
+                self.request_speed.reset();
                 self.turn = Some(Turn::Foreground(turn_id.clone()));
                 let uuid = uuid_for(&message_id);
                 let message = self.user_message(&text, &images, &uuid, false);
@@ -598,6 +623,7 @@ impl<L: Launcher> Session<L> {
                 self.aborting = true;
                 self.prompt = None;
                 self.steers.clear();
+                self.request_speed.reset();
                 // A prompt held until initialize belongs to this turn. The
                 // initialize response must not write it after the turn is
                 // canceled.
@@ -709,6 +735,7 @@ impl<L: Launcher> Session<L> {
         if subagent {
             return;
         }
+        self.observe_request_timing(&message);
         match kind {
             "system" => self.on_system(&message),
             "stream_event" => self.on_stream(&message["event"]),
@@ -741,6 +768,9 @@ impl<L: Launcher> Session<L> {
                 // Each turn opens with an `init`: one that came with no
                 // result for the interrupted turn means none is coming.
                 self.aborting = false;
+                if let Some(model) = message["model"].as_str().filter(|m| !m.is_empty()) {
+                    self.runtime_model = Some(model.to_string());
+                }
                 if let Some(session_id) = message["session_id"].as_str()
                     && self.session_id.as_deref() != Some(session_id)
                 {
@@ -770,7 +800,12 @@ impl<L: Launcher> Session<L> {
                     let turn = Some(token.clone());
                     self.turn = None;
                     self.steers.clear();
-                    self.emit(ProviderEvent::TurnCompleted { turn, usage: None });
+                    self.request_speed.reset();
+                    self.emit(ProviderEvent::TurnCompleted {
+                        turn,
+                        usage: None,
+                        metrics: Vec::new(),
+                    });
                 }
             }
             // A command can be moved only from here on, a few seconds into
@@ -911,6 +946,49 @@ impl<L: Launcher> Session<L> {
                     event["usage"]["output_tokens"].as_u64(),
                 ) {
                     self.usage.context_used = Some(used + output);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Only the main conversation is timed: a subagent's requests run beside it, not in turn.
+    fn observe_request_timing(&mut self, message: &Value) {
+        match message["type"].as_str() {
+            Some("system") if message["subtype"] == "init" => {
+                if self.turn.is_none() {
+                    self.request_speed.reset();
+                }
+                let now = self.now();
+                self.request_speed.input_arrived(now);
+            }
+            Some("user") => {
+                if message["isReplay"].as_bool() != Some(true) {
+                    let now = self.now();
+                    self.request_speed.input_arrived(now);
+                }
+            }
+            Some("stream_event") => {
+                let event = &message["event"];
+                let now = self.now();
+                match event["type"].as_str() {
+                    Some("message_start") => {
+                        let sent = message["ttft_ms"]
+                            .as_f64()
+                            .filter(|ttft| ttft.is_finite())
+                            .map(|ttft| now - ttft);
+                        self.request_speed.request_started(sent);
+                    }
+                    Some("message_delta") => {
+                        if let Some(tokens) = event["usage"]["output_tokens"]
+                            .as_f64()
+                            .filter(|tokens| tokens.is_finite() && *tokens >= 0.0)
+                        {
+                            self.request_speed.request_output_tokens(tokens);
+                        }
+                    }
+                    Some("message_stop") => self.request_speed.request_stopped(now),
+                    _ => {}
                 }
             }
             _ => {}
@@ -1062,9 +1140,19 @@ impl<L: Launcher> Session<L> {
         self.steers.clear();
         let Some(_) = self.turn else {
             // A result after an interrupt or for a turn already closed.
+            self.result_meter.observe(message, None, None);
+            self.request_speed.reset();
             return;
         };
         let turn = self.turn_id();
+        let model = self
+            .runtime_model
+            .clone()
+            .or_else(|| self.settings.model.clone());
+        let metrics =
+            self.result_meter
+                .observe(message, model.as_deref(), Some(&self.request_speed));
+        self.request_speed.reset();
         let session_lost = message["errors"]
             .as_array()
             .into_iter()
@@ -1088,6 +1176,7 @@ impl<L: Launcher> Session<L> {
             self.emit(ProviderEvent::TurnCompleted {
                 turn,
                 usage: Some(self.usage_of(message)),
+                metrics,
             });
         } else {
             let errors: Vec<&str> = message["errors"]
@@ -1251,6 +1340,12 @@ impl<L: Launcher> Session<L> {
             _ => {}
         }
     }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
 }
 
 /// A stable UUID for a client message id (the CLI wants a UUID).

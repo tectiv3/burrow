@@ -20,10 +20,15 @@
 pub mod controlled;
 pub mod echo;
 pub mod group;
+pub mod metrics;
 pub mod owner_only;
 pub mod process;
 pub mod sandbox;
 pub mod session_bus;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -305,6 +310,8 @@ pub enum ProviderEvent {
     TurnCompleted {
         turn: Option<String>,
         usage: Option<Value>,
+        /// Provider-reported turn metrics (`AgentMetric[]`), possibly empty.
+        metrics: Vec<crate::metrics::AgentMetric>,
     },
     TurnFailed {
         turn: Option<String>,
@@ -341,11 +348,24 @@ pub enum ProviderEvent {
     RuntimeInfo { info: Value },
 }
 
+/// The answer to one session control call.
+pub type ControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The control operations a live provider session exposes to the daemon.
+///
+/// Unit 4b's Pi bridge answers `steer_withdraw` through this seam. Until
+/// that bridge is wired in on this base, providers (Pi included) leave
+/// [`Session::control`] unset and the daemon's own hold decides.
+pub trait SessionControl: Send + Sync + std::fmt::Debug {
+    fn steer_withdraw(&self, id: &str) -> ControlFuture<'_, Result<bool, String>>;
+}
+
 /// The two ends of a running session.
 #[derive(Debug)]
 pub struct Session {
     pub commands: mpsc::UnboundedSender<Command>,
     pub events: mpsc::UnboundedReceiver<ProviderEvent>,
+    pub control: Option<Arc<dyn SessionControl>>,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -1175,6 +1175,7 @@ impl burrow_provider::Provider for SessionReported {
                         let _ = events.send(ProviderEvent::TurnCompleted {
                             turn: Some(turn_id),
                             usage: None,
+                            metrics: Vec::new(),
                         });
                     }
                     Command::Shutdown => break,
@@ -1185,6 +1186,7 @@ impl burrow_provider::Provider for SessionReported {
         Ok(burrow_provider::Session {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 
@@ -1383,6 +1385,7 @@ impl burrow_provider::Provider for Install {
         Ok(burrow_provider::Session {
             commands: inner.commands,
             events: receiver,
+            control: None,
         })
     }
 }
@@ -1648,6 +1651,7 @@ impl burrow_provider::Provider for Recording {
         Ok(burrow_provider::Session {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 }

@@ -345,6 +345,7 @@ pub fn canonical(row: &Row) -> TimelineEntry {
             end_seq: row.seq,
         }],
         collapsed: Vec::new(),
+        turn_metrics: row.turn_metrics.clone(),
     }
 }
 
@@ -388,6 +389,10 @@ fn merge_identity(existing: &TimelineEntry, entry: &TimelineEntry) -> Option<Tim
                     &entry.source_seq_ranges,
                 ),
                 collapsed: with_kind(&existing.collapsed, &[], TOOL_LIFECYCLE),
+                turn_metrics: entry
+                    .turn_metrics
+                    .clone()
+                    .or_else(|| existing.turn_metrics.clone()),
                 ..existing.clone()
             })
         }
@@ -395,6 +400,11 @@ fn merge_identity(existing: &TimelineEntry, entry: &TimelineEntry) -> Option<Tim
             if existing.item["type"] != "plugin" {
                 return None;
             }
+            let turn_metrics = entry.turn_metrics.clone().or_else(|| {
+                (existing.turn_id == entry.turn_id)
+                    .then(|| existing.turn_metrics.clone())
+                    .flatten()
+            });
             Some(TimelineEntry {
                 seq_start: existing.seq_start,
                 source_seq_ranges: merge_ranges(
@@ -402,6 +412,7 @@ fn merge_identity(existing: &TimelineEntry, entry: &TimelineEntry) -> Option<Tim
                     &entry.source_seq_ranges,
                 ),
                 collapsed: with_kind(&existing.collapsed, &[], IDENTITY),
+                turn_metrics,
                 ..entry.clone()
             })
         }
@@ -505,6 +516,10 @@ fn merge_text(previous: &TimelineEntry, entry: &TimelineEntry) -> Option<Timelin
         seq_end: entry.seq_end,
         source_seq_ranges: merge_ranges(&previous.source_seq_ranges, &entry.source_seq_ranges),
         collapsed: with_kind(&previous.collapsed, &entry.collapsed, collapse),
+        turn_metrics: entry
+            .turn_metrics
+            .clone()
+            .or_else(|| previous.turn_metrics.clone()),
         ..previous.clone()
     })
 }
@@ -557,6 +572,7 @@ mod tests {
                 item: item.clone(),
                 turn_id: turn.map(str::to_string),
                 timestamp: format!("2026-01-01T00:00:{n:02}.000Z"),
+                turn_metrics: None,
             })
             .collect()
     }
@@ -795,6 +811,7 @@ mod tests {
                 item: item.clone(),
                 turn_id: turn.clone(),
                 timestamp: String::new(),
+                turn_metrics: None,
             })
             .collect();
         let projection = Projection::new(&rows);

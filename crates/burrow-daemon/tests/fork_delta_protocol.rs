@@ -86,6 +86,7 @@ async fn server_info_and_status_report_commit_and_landed_features() {
         "usageSources",
         "providerUsageList",
         "usageReportUpdates",
+        "steerTracking",
     ] {
         assert_eq!(
             hello["features"].get(flag),
@@ -150,18 +151,11 @@ async fn track_steer_requires_a_message_id() {
 async fn new_request_kinds_are_unknown_schema_until_their_units_land() {
     let running = daemon().await;
     let (mut ws, _) = connect(&running).await;
-    let requests = [
-        (
-            "control",
-            json!({"type": "agent.provider_subagents.control.request",
+    let requests = [(
+        "control",
+        json!({"type": "agent.provider_subagents.control.request",
                    "parentAgentId": "p1", "subagentId": "c1", "action": "stop"}),
-        ),
-        (
-            "steer",
-            json!({"type": "agent.steer.withdraw.request",
-                   "agentId": "a1", "messageId": "m1"}),
-        ),
-    ];
+    )];
     for (id, message) in requests {
         let response = request(&mut ws, id, message.clone()).await;
         assert_eq!(response["type"], "rpc_error", "{id}: {response}");

@@ -113,6 +113,7 @@ impl Provider for EchoProvider {
         Ok(Session {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 }
@@ -347,6 +348,7 @@ impl Worker {
                 self.emit(ProviderEvent::TurnCompleted {
                     turn,
                     usage: Some(json!({"inputTokens": 1, "outputTokens": 1})),
+                    metrics: Vec::new(),
                 });
                 true
             }

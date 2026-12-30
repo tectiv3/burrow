@@ -9,6 +9,7 @@
 
 pub mod catalog;
 pub mod history;
+pub mod metrics;
 pub mod probe;
 pub mod process;
 pub mod rate_limit;
@@ -178,6 +179,7 @@ impl Provider for ClaudeProvider {
         Ok(ProviderSession {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 

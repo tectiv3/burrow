@@ -32,6 +32,7 @@ use crate::background::{self, Background, Step};
 use crate::catalog::{self, Catalog};
 use crate::process::Output;
 use crate::tools;
+use crate::turn_meter::{CodexTurnMeter, is_local_tool_item_type};
 
 /// Paseo opens a new assistant message of a turn with this rule.
 const MESSAGE_BOUNDARY: &str = "\n\n---\n\n";
@@ -265,6 +266,10 @@ pub struct Session<L: Launcher> {
     background_at: Option<tokio::time::Instant>,
     /// The list request awaited, and when it is late.
     background_asked: Option<(u64, tokio::time::Instant)>,
+    turn_meter: CodexTurnMeter,
+    /// Wall-clock milliseconds for turn metering; tests inject a scripted
+    /// clock so replay transcripts are deterministic.
+    clock: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
 
 impl<L: Launcher> Session<L> {
@@ -312,7 +317,19 @@ impl<L: Launcher> Session<L> {
             background: Background::default(),
             background_at: None,
             background_asked: None,
+            turn_meter: CodexTurnMeter::default(),
+            clock: Arc::new(now_ms),
         }
+    }
+
+    /// A session whose wall-clock readings come from `clock`.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
     }
 
     fn emit(&self, event: ProviderEvent) {
@@ -594,6 +611,7 @@ impl<L: Launcher> Session<L> {
         self.held = None;
         self.held_steers.clear();
         self.tracking = Tracking::default();
+        self.turn_meter.reset();
     }
 
     // --- commands -----------------------------------------------------------
@@ -1383,6 +1401,7 @@ impl<L: Launcher> Session<L> {
             }
             "item/started" => {
                 let item = &params["item"];
+                self.meter_item(item, true);
                 if tools::item_type(item).as_deref() == Some("commandExecution") {
                     let process = item["processId"].as_str();
                     self.background
@@ -1393,6 +1412,7 @@ impl<L: Launcher> Session<L> {
             }
             "item/completed" => {
                 let item = &params["item"];
+                self.meter_item(item, false);
                 if tools::item_type(item).as_deref() == Some("commandExecution") {
                     self.background_changed();
                 }
@@ -1414,6 +1434,9 @@ impl<L: Launcher> Session<L> {
             }
             "turn/plan/updated" => self.item(tools::plan_todo(&params["plan"])),
             "thread/tokenUsage/updated" => {
+                let model = self.model.clone().or_else(|| self.settings.model.clone());
+                self.turn_meter
+                    .token_usage(&params["tokenUsage"], model.as_deref(), self.now());
                 if let Some(usage) = usage(&params["tokenUsage"]) {
                     self.latest_usage = Some(usage.clone());
                     self.emit(ProviderEvent::UsageUpdated { usage });
@@ -1447,6 +1470,7 @@ impl<L: Launcher> Session<L> {
         let Some(native) = params["turn"]["id"].as_str() else {
             return;
         };
+        self.turn_meter.begin(self.now());
         self.native_turn = Some(native.to_string());
         self.turn_requested = false;
         self.tracking = Tracking::default();
@@ -1488,6 +1512,11 @@ impl<L: Launcher> Session<L> {
             .as_str()
             .unwrap_or("Codex turn failed")
             .to_string();
+        let metrics = if matches!(status, "failed" | "interrupted") {
+            Vec::new()
+        } else {
+            self.turn_meter.finish(self.now())
+        };
         self.end_turn();
         match status {
             "failed" => self.emit(ProviderEvent::TurnFailed {
@@ -1503,6 +1532,7 @@ impl<L: Launcher> Session<L> {
             _ => self.emit(ProviderEvent::TurnCompleted {
                 turn,
                 usage: self.latest_usage.clone(),
+                metrics,
             }),
         }
     }
@@ -1528,6 +1558,28 @@ impl<L: Launcher> Session<L> {
             self.tracking.boundary = false;
         }
         self.item(json!({"type": "assistant_message", "messageId": item, "text": shown}));
+    }
+
+    fn meter_item(&mut self, item: &Value, started: bool) {
+        let Some(kind) = tools::item_type(item) else {
+            return;
+        };
+        let now = self.now();
+        if kind == "userMessage" {
+            self.turn_meter.user_message(now);
+            return;
+        }
+        if !is_local_tool_item_type(Some(kind.as_str())) {
+            return;
+        }
+        let Some(id) = item["id"].as_str() else {
+            return;
+        };
+        if started {
+            self.turn_meter.tool_started(id, now);
+        } else {
+            self.turn_meter.tool_ended(id, now);
+        }
     }
 
     fn on_item_started(&mut self, raw: &Value) {
@@ -1640,6 +1692,12 @@ impl<L: Launcher> Session<L> {
         self.tracking.unpaired_notifications += 1;
         self.item(json!({"type": "compaction", "status": "completed"}));
     }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
 }
 
 /// `toAgentUsage`: the last request's tokens, and the context meter.

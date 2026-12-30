@@ -276,6 +276,7 @@ pub(super) fn begin_with(
     for prompt in &prompts {
         let item = prompt.body.user_message.clone();
         record(daemon, agent_id, Some(turn_id.clone()), item);
+        super::steering::settle_read_guard(daemon, agent_id, &mut state, &prompt.id);
     }
     let new = TurnKey {
         generation: live.generation,

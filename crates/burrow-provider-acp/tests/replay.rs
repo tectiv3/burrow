@@ -293,6 +293,7 @@ async fn a_text_turn_waits_for_the_model_and_streams() {
     assert!(events.contains(&ProviderEvent::TurnCompleted {
         turn: Some("t1".into()),
         usage: Some(json!({"inputTokens": 10, "outputTokens": 2, "cachedInputTokens": 1})),
+        metrics: Vec::new(),
     }));
     let turn_items = events
         .iter()

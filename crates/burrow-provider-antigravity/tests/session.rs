@@ -213,6 +213,7 @@ fn completed(tokens: u64, prompts: u64) -> ProviderEvent {
         usage: Some(
             json!({"inputTokens": tokens, "outputTokens": prompts, "cachedInputTokens": 0}),
         ),
+        metrics: Vec::new(),
     }
 }
 
@@ -395,7 +396,11 @@ async fn a_turn_without_usage_does_not_repeat_the_last_ones() {
     let id = rig.turn().await;
     rig.answer(id, json!({"stopReason": "end_turn"}));
     let turn = Some("t1".to_string());
-    let expected = ProviderEvent::TurnCompleted { turn, usage: None };
+    let expected = ProviderEvent::TurnCompleted {
+        turn,
+        usage: None,
+        metrics: Vec::new(),
+    };
     assert_eq!(rig.outcome().await, expected);
 }
 

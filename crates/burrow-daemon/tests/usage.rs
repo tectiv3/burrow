@@ -65,6 +65,7 @@ impl Provider for FakeProvider {
         Ok(Session {
             commands,
             events: events_rx,
+            control: None,
         })
     }
 }

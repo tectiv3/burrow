@@ -1198,7 +1198,11 @@ impl<L: Launcher> Session<L> {
                 code: None,
                 diagnostic: None,
             },
-            None => ProviderEvent::TurnCompleted { turn, usage: None },
+            None => ProviderEvent::TurnCompleted {
+                turn,
+                usage: None,
+                metrics: Vec::new(),
+            },
         }
     }
 

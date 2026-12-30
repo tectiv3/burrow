@@ -206,7 +206,6 @@ async fn status(daemon: &Daemon, request_id: &str) -> Value {
     )
 }
 
-
 /// `list_provider_models_response`: the provider's models as the providers
 /// snapshot has them.
 fn models(daemon: &Daemon, request: &ProviderRequest) -> Value {
