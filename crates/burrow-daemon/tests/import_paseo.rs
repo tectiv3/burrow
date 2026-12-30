@@ -10,6 +10,7 @@ use std::time::Duration;
 use burrow_daemon::paseo_import::{self, Options, Report};
 use burrow_daemon::{Config, Daemon, start};
 use paseo_client::{Client, ConnState, Event, EventReceiver};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -577,5 +578,452 @@ fn an_agent_outside_any_workspace_gets_one_for_its_cwd() {
     assert_eq!(workspace.cwd, CWD);
     // Paseo's project for that root is the one it joins.
     assert_eq!(workspace.project_id, "prj_0123456789abcdef");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+fn database_workspace(id: &str, project_id: &str, archived_at: Option<&str>) -> Value {
+    json!({
+        "workspaceId": id, "projectId": project_id, "cwd": CWD, "kind": "directory",
+        "displayName": "code", "title": null, "branch": null, "worktreeRoot": null,
+        "baseBranch": null, "isPaseoOwnedWorktree": false, "isPaseoOwnedDirectory": false,
+        "mainRepoRoot": null, "createdAt": "2026-09-01T10:00:00.000Z",
+        "updatedAt": "2026-09-01T10:00:00.000Z", "archivedAt": archived_at,
+        "pinnedAt": "2026-09-01T11:00:00.000Z", "labels": ["infra"], "metadata": {},
+        "background": false,
+    })
+}
+
+fn insert_database_agent(conn: &Connection, record: &Value) {
+    let record_json = record.to_string();
+    conn.execute(
+        "INSERT INTO agents (id, provider, cwd, workspace_id, title, last_status, internal, \
+         background, created_at, updated_at, last_activity_at, last_user_message_at, archived_at, \
+         record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            record["id"].as_str().unwrap_or("missing-id"),
+            record["provider"].as_str().unwrap_or("claude"),
+            record["cwd"].as_str().unwrap_or(CWD),
+            record["workspaceId"].as_str(),
+            record["title"].as_str(),
+            record["lastStatus"].as_str().unwrap_or("closed"),
+            record["internal"].as_bool().map(i64::from).unwrap_or(0),
+            record["background"].as_bool().map(i64::from).unwrap_or(0),
+            record["createdAt"]
+                .as_str()
+                .unwrap_or("2026-09-01T10:00:00.000Z"),
+            record["updatedAt"]
+                .as_str()
+                .unwrap_or("2026-09-01T10:00:00.000Z"),
+            record["lastActivityAt"].as_str(),
+            record["lastUserMessageAt"].as_str(),
+            record["archivedAt"].as_str(),
+            record_json,
+        ],
+    )
+    .unwrap();
+}
+
+fn insert_database_workspace(conn: &Connection, record: &Value) {
+    let record_json = record.to_string();
+    conn.execute(
+        "INSERT INTO workspaces (workspace_id, project_id, background, created_at, updated_at, \
+         archived_at, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            record["workspaceId"]
+                .as_str()
+                .unwrap_or("missing-workspace"),
+            record["projectId"].as_str(),
+            record["background"].as_bool().map(i64::from).unwrap_or(0),
+            record["createdAt"]
+                .as_str()
+                .unwrap_or("2026-09-01T10:00:00.000Z"),
+            record["updatedAt"]
+                .as_str()
+                .unwrap_or("2026-09-01T10:00:00.000Z"),
+            record["archivedAt"].as_str(),
+            record_json,
+        ],
+    )
+    .unwrap();
+}
+
+fn write_database(paseo: &Path, agents: &[Value], workspaces: &[Value]) {
+    fs::create_dir_all(paseo).unwrap();
+    let conn = Connection::open(paseo.join("paseo.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE agents (
+            id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            workspace_id TEXT,
+            title TEXT,
+            last_status TEXT NOT NULL,
+            internal INTEGER NOT NULL DEFAULT 0,
+            background INTEGER NOT NULL DEFAULT 0,
+            owner_daemon_id TEXT,
+            owner_execution_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_activity_at TEXT,
+            last_user_message_at TEXT,
+            archived_at TEXT,
+            record_json TEXT NOT NULL
+        );
+        CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            background INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            archived_at TEXT,
+            record_json TEXT NOT NULL
+        );",
+    )
+    .unwrap();
+    for record in agents {
+        insert_database_agent(&conn, record);
+    }
+    for record in workspaces {
+        insert_database_workspace(&conn, record);
+    }
+}
+
+#[test]
+fn imports_agents_and_workspaces_from_paseo_023_database() {
+    let root = scratch();
+    let paseo = root.join("paseo");
+    let claude = root.join("claude");
+    let active_workspace = "wks_0123456789abcdef";
+    let archived_workspace = "wks_archived_in_use";
+    let unused_archived_workspace = "wks_archived_unused";
+    let archived_agent = "5c7d9e2f-8a1b-4d3c-b6e5-7f0a1b2c3d42";
+    write(
+        &paseo.join("projects/projects.json"),
+        &json!([
+            {"projectId": "prj_0123456789abcdef", "rootPath": CWD, "kind": "non_git",
+             "displayName": "code", "projectKey": CWD, "customName": "Code",
+             "createdAt": "2026-09-01T10:00:00.000Z", "updatedAt": "2026-09-01T10:00:00.000Z",
+             "archivedAt": null},
+            {"projectId": "prj_fedcba9876543210", "rootPath": "/home/user/old", "kind": "git",
+             "displayName": "old", "createdAt": "2026-08-01T10:00:00.000Z",
+             "updatedAt": "2026-08-01T10:00:00.000Z", "archivedAt": "2026-08-02T10:00:00.000Z"},
+        ])
+        .to_string(),
+    );
+    write(
+        &paseo.join("projects/workspace-labels.json"),
+        &json!([
+            {"name": "infra", "color": "teal"},
+            {"name": "Ready to ship", "color": "emerald"},
+        ])
+        .to_string(),
+    );
+    // Paseo 0.23 leaves these behind after moving the registries to SQLite.
+    fs::create_dir_all(paseo.join("agents.migrated")).unwrap();
+    write(
+        &paseo.join("projects/workspaces.v2.json.sqlite-migrated"),
+        r#"{"migratedToSqlite":true,"database":"paseo.db"}"#,
+    );
+    let mut archived_agent_record = agent(archived_agent, "claude", "Old work");
+    archived_agent_record["archivedAt"] = "2026-09-04T10:00:00.000Z".into();
+    archived_agent_record["persistence"]["sessionId"] = "no-such-session".into();
+    let mut archived_workspace_record = database_workspace(
+        archived_workspace,
+        "prj_0123456789abcdef",
+        Some("2026-09-05T10:00:00.000Z"),
+    );
+    archived_workspace_record["title"] = "Archived but still in use".into();
+    let mut active_agent = agent(ACTIVE, "claude", "Fix the build");
+    active_agent["workspaceId"] = archived_workspace.into();
+    write_database(
+        &paseo,
+        &[
+            active_agent,
+            archived_agent_record,
+            agent(OPENCODE, "opencode", "OpenCode agent"),
+            json!({"id": "not-a-valid-agent"}),
+        ],
+        &[
+            database_workspace(active_workspace, "prj_0123456789abcdef", None),
+            archived_workspace_record,
+            database_workspace(
+                unused_archived_workspace,
+                "prj_0123456789abcdef",
+                Some("2026-09-06T10:00:00.000Z"),
+            ),
+        ],
+    );
+    let transcript = [
+        json!({"type": "user", "uuid": "u1", "timestamp": "2026-09-03T09:59:00.000Z",
+               "message": {"role": "user", "content": "Why does the build fail?"}}),
+        json!({"type": "assistant", "uuid": "a1", "timestamp": "2026-09-03T09:59:30.000Z",
+               "message": {"content": [{"type": "text", "text": "A missing semicolon."}]}}),
+    ]
+    .map(|line| line.to_string())
+    .join("\n");
+    write(
+        &claude.join(format!("projects/-home-user-code/{SESSION}.jsonl")),
+        &transcript,
+    );
+
+    let home = root.join("burrow");
+    let dry = import(&paseo, &home, &claude, true);
+    assert_eq!((dry.agents, dry.projects, dry.workspaces), (2, 1, 2));
+    assert_eq!(dry.labels, 2);
+    assert_eq!(dry.skipped, 4);
+    assert!(!home.exists(), "a dry run writes nothing");
+    assert!(
+        !dry.lines
+            .iter()
+            .any(|line| line.contains("shows Paseo moved")),
+        "the database answered for both registries: {:?}",
+        dry.lines
+    );
+
+    let report = import(&paseo, &home, &claude, false);
+    assert_eq!(
+        (
+            report.agents,
+            report.projects,
+            report.workspaces,
+            report.labels
+        ),
+        (2, 1, 2, 2)
+    );
+    assert_eq!(report.lines, dry.lines);
+    let text = report.lines.join("\n");
+    assert!(text.contains("paseo.db: 3 agents"), "{text}");
+    assert!(text.contains("paseo.db: 3 workspaces"), "{text}");
+    assert!(
+        text.contains("skip: agent #4 in paseo.db"),
+        "a corrupt database record is skipped on its own: {text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "skip: workspace {unused_archived_workspace} {CWD}: archived"
+        )),
+        "{text}"
+    );
+
+    let loaded = burrow_daemon::persist::read(&home).unwrap();
+    let active = loaded
+        .agents
+        .iter()
+        .find(|record| record.snapshot.id == ACTIVE)
+        .expect("the active agent");
+    assert_eq!(active.snapshot.title.as_deref(), Some("Fix the build"));
+    assert_eq!(
+        active.snapshot.workspace_id.as_deref(),
+        Some(archived_workspace)
+    );
+    assert_eq!(
+        active.snapshot.labels.get("team").map(String::as_str),
+        Some("core")
+    );
+    assert_eq!(
+        active.snapshot.persistence.as_ref().unwrap()["sessionId"],
+        SESSION
+    );
+    assert_eq!(active.snapshot.updated_at, "2026-09-03T10:00:00.000Z");
+    let archived = loaded
+        .agents
+        .iter()
+        .find(|record| record.snapshot.id == archived_agent)
+        .expect("the archived agent");
+    assert_eq!(
+        archived.snapshot.archived_at.as_deref(),
+        Some("2026-09-04T10:00:00.000Z")
+    );
+    assert!(
+        loaded
+            .agents
+            .iter()
+            .all(|record| record.snapshot.id != OPENCODE)
+    );
+
+    let workspace = loaded
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == active_workspace)
+        .expect("the active workspace from paseo.db");
+    assert_eq!(workspace.project_id, "prj_0123456789abcdef");
+    assert_eq!(workspace.cwd, CWD);
+    assert_eq!(workspace.labels, ["infra"]);
+    assert_eq!(
+        workspace.pinned_at.as_deref(),
+        Some("2026-09-01T11:00:00.000Z")
+    );
+    let archived_workspace_record = loaded
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == archived_workspace)
+        .expect("the archived workspace used by an active agent");
+    assert_eq!(archived_workspace_record.project_id, "prj_0123456789abcdef");
+    assert_eq!(
+        archived_workspace_record.title.as_deref(),
+        Some("Archived but still in use")
+    );
+    assert_eq!(archived_workspace_record.archived_at, None);
+    assert!(
+        loaded
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.workspace_id != unused_archived_workspace)
+    );
+    assert!(
+        loaded
+            .projects
+            .iter()
+            .any(|project| project.project_id == "prj_0123456789abcdef")
+    );
+    assert!(
+        loaded
+            .projects
+            .iter()
+            .all(|project| project.project_id != "prj_fedcba9876543210")
+    );
+    assert_eq!(
+        loaded
+            .labels
+            .iter()
+            .map(|label| label.name.as_str())
+            .collect::<Vec<_>>(),
+        ["infra", "Ready to ship"]
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn database_rows_win_when_legacy_files_also_exist() {
+    let root = scratch();
+    let paseo = root.join("paseo");
+    write(
+        &paseo.join("projects/projects.json"),
+        &json!([
+            {"projectId": "prj_0123456789abcdef", "rootPath": CWD, "kind": "non_git",
+             "displayName": "code", "projectKey": CWD,
+             "createdAt": "2026-09-01T10:00:00.000Z", "updatedAt": "2026-09-01T10:00:00.000Z",
+             "archivedAt": null},
+        ])
+        .to_string(),
+    );
+    let legacy_agent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    write(
+        &paseo.join(format!("agents/home-user-code/{legacy_agent}.json")),
+        &agent(legacy_agent, "claude", "Legacy agent").to_string(),
+    );
+    write(
+        &paseo.join("projects/workspaces.json"),
+        &json!([
+            {"workspaceId": "wks_legacy", "projectId": "prj_0123456789abcdef",
+             "cwd": CWD, "kind": "directory", "displayName": "legacy",
+             "createdAt": "2026-09-01T10:00:00.000Z",
+             "updatedAt": "2026-09-01T10:00:00.000Z", "archivedAt": null},
+        ])
+        .to_string(),
+    );
+    let mut db_agent = agent(ACTIVE, "claude", "Database agent");
+    db_agent["workspaceId"] = "wks_database".into();
+    write_database(
+        &paseo,
+        &[db_agent],
+        &[database_workspace(
+            "wks_database",
+            "prj_0123456789abcdef",
+            None,
+        )],
+    );
+    let home = root.join("burrow");
+    let report = import(&paseo, &home, &root.join("claude"), false);
+    assert_eq!((report.agents, report.workspaces), (1, 1));
+    let loaded = burrow_daemon::persist::read(&home).unwrap();
+    assert!(
+        loaded
+            .agents
+            .iter()
+            .any(|record| record.snapshot.id == ACTIVE)
+    );
+    assert!(
+        loaded
+            .agents
+            .iter()
+            .all(|record| record.snapshot.id != legacy_agent)
+    );
+    assert!(
+        loaded
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.workspace_id == "wks_database")
+    );
+    assert!(
+        loaded
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.workspace_id != "wks_legacy")
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn falls_back_to_legacy_json_when_database_tables_are_absent_or_empty() {
+    let root = scratch();
+    let (paseo, claude) = paseo_home(&root);
+    let conn = Connection::open(paseo.join("paseo.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            background INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            archived_at TEXT,
+            record_json TEXT NOT NULL
+        );",
+    )
+    .unwrap();
+    let home = root.join("burrow");
+    let report = import(&paseo, &home, &claude, false);
+    assert_eq!(
+        (report.agents, report.projects, report.workspaces),
+        (6, 1, 1),
+        "{:?}",
+        report.lines
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn warns_when_migrated_files_have_no_readable_database() {
+    let root = scratch();
+    let paseo = root.join("paseo");
+    fs::create_dir_all(paseo.join("agents.migrated")).unwrap();
+    write(
+        &paseo.join("projects/workspaces.v2.json.sqlite-migrated"),
+        r#"{"migratedToSqlite":true,"database":"paseo.db"}"#,
+    );
+    write(&paseo.join("projects/projects.json"), "[]");
+    let home = root.join("burrow");
+    let report = import(&paseo, &home, &root.join("claude"), true);
+    assert_eq!((report.agents, report.workspaces), (0, 0));
+    let text = report.lines.join("\n");
+    assert_eq!(report.warnings, 2, "{text}");
+    assert!(text.contains("agents.migrated"), "{text}");
+    assert!(
+        text.contains("projects/workspaces.v2.json.sqlite-migrated"),
+        "{text}"
+    );
+    assert_eq!(text.matches("restore paseo.db").count(), 2, "{text}");
+
+    write(&paseo.join("paseo.db"), "not sqlite");
+    let report = import(&paseo, &home, &root.join("claude"), true);
+    let text = report.lines.join("\n");
+    assert!(text.contains("paseo.db: cannot read database"), "{text}");
+    assert!(text.contains("agents.migrated"), "{text}");
+    assert!(
+        text.contains("projects/workspaces.v2.json.sqlite-migrated"),
+        "{text}"
+    );
+    assert_eq!(report.agents, 0);
+    assert_eq!(report.workspaces, 0);
     fs::remove_dir_all(&root).unwrap();
 }

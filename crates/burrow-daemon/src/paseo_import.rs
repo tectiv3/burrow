@@ -1,13 +1,21 @@
 //! A one-time import of a Paseo home (`burrow import-paseo`).
 //!
-//! Paseo's records are read, never written. Their layout, from Paseo 0.11
-//! (`agent-storage.ts`, `workspace-registry.ts`):
+//! Paseo's records are read, never written. Paseo 0.23 keeps agents and
+//! workspaces in `<paseo>/paseo.db`, with the full record in `record_json`
+//! (`agent-storage-table.ts`, `workspace-registry-table.ts`):
+//!
+//! ```text
+//! <paseo>/paseo.db                           agents and workspaces tables, archived rows included
+//! <paseo>/projects/projects.json             the project registry
+//! <paseo>/projects/workspace-labels.json     the label catalog (0.5 and later)
+//! ```
+//!
+//! Older homes, and a database without those tables or rows, fall back to
+//! the pre-0.23 layout (`agent-storage.ts`, `workspace-registry.ts`):
 //!
 //! ```text
 //! <paseo>/agents/<cwd slug>/<agentId>.json   one record per agent (also read directly under agents/)
-//! <paseo>/projects/projects.json             the project registry
 //! <paseo>/projects/workspaces.json           the workspace registry
-//! <paseo>/projects/workspace-labels.json     the label catalog (0.5 and later)
 //! ```
 //!
 //! They go into Burrow's home through the store, as if Burrow had
@@ -38,6 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use burrow_protocol::directory::{
     AgentSnapshot, AgentStatus, AttentionReason, ProjectKind, WorkspaceKind,
@@ -45,6 +54,7 @@ use burrow_protocol::directory::{
 use burrow_protocol::labels::LabelDefinition;
 use burrow_provider::ProviderInfo;
 use burrow_provider_claude::history;
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -202,7 +212,8 @@ struct PaseoProject {
 #[serde(rename_all = "camelCase")]
 struct PaseoWorkspace {
     workspace_id: String,
-    project_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
     cwd: String,
     kind: WorkspaceKind,
     display_name: String,
@@ -379,8 +390,213 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
 
 fn read_paseo(from: &Path, report: &mut Report) -> io::Result<Paseo> {
     let projects = registry(from, "projects/projects.json", "project", report)?;
-    let workspaces = registry(from, "projects/workspaces.json", "workspace", report)?;
     let labels = registry(from, "projects/workspace-labels.json", "label", report)?;
+    let database = open_database(from, report);
+
+    let (workspaces, workspaces_status) = match database.as_ref() {
+        Some(conn) => {
+            let read = database_records::<PaseoWorkspace>(conn, "workspaces", "workspace", report);
+            if read.status == DbStatus::Rows {
+                report.note(format!("paseo.db: {} workspaces", read.records.len()));
+                (read.records, read.status)
+            } else {
+                (
+                    registry(from, "projects/workspaces.json", "workspace", report)?,
+                    read.status,
+                )
+            }
+        }
+        None => (
+            registry(from, "projects/workspaces.json", "workspace", report)?,
+            DbStatus::Unreadable,
+        ),
+    };
+    if workspaces_status.unavailable()
+        && let Some(marker) = migrated_workspaces_marker(from)
+    {
+        report.warn(format!(
+            "{marker} shows Paseo moved workspaces into paseo.db, but no workspaces could be \
+             read from paseo.db; restore paseo.db to import them"
+        ));
+    }
+
+    let (mut agents, agents_status) = match database.as_ref() {
+        Some(conn) => {
+            let read = database_records::<PaseoAgent>(conn, "agents", "agent", report);
+            if read.status == DbStatus::Rows {
+                report.note(format!("paseo.db: {} agents", read.records.len()));
+                (read.records, read.status)
+            } else {
+                (legacy_agents(from, report)?, read.status)
+            }
+        }
+        None => (legacy_agents(from, report)?, DbStatus::Unreadable),
+    };
+    if agents_status.unavailable()
+        && let Some(marker) = migrated_agents_marker(from)
+    {
+        report.warn(format!(
+            "{marker} shows Paseo moved agents into paseo.db, but no agents could be read \
+             from paseo.db; restore paseo.db to import them"
+        ));
+    }
+    agents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Ok(Paseo {
+        projects,
+        workspaces,
+        labels,
+        agents,
+    })
+}
+
+struct DbRead<T> {
+    status: DbStatus,
+    records: Vec<T>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbStatus {
+    Rows,
+    Empty,
+    MissingTable,
+    Unreadable,
+}
+
+impl DbStatus {
+    fn unavailable(self) -> bool {
+        matches!(self, Self::MissingTable | Self::Unreadable)
+    }
+}
+
+fn open_database(from: &Path, report: &mut Report) -> Option<Connection> {
+    let path = from.join("paseo.db");
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            report.warn(format!(
+                "{}: not a regular file; agents and workspaces were not read from it",
+                shown_path(from, &path)
+            ));
+            return None;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            report.warn(format!(
+                "{}: cannot read ({err}); agents and workspaces were not read from it",
+                shown_path(from, &path)
+            ));
+            return None;
+        }
+    }
+    let conn = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => conn,
+        Err(err) => {
+            report.warn(format!(
+                "{}: cannot open read-only ({err}); agents and workspaces were not read from it",
+                shown_path(from, &path)
+            ));
+            return None;
+        }
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Err(err) = conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        report.warn(format!(
+            "{}: cannot read database ({err}); agents and workspaces were not read from it",
+            shown_path(from, &path)
+        ));
+        return None;
+    }
+    Some(conn)
+}
+
+fn database_records<T: DeserializeOwned>(
+    conn: &Connection,
+    table: &str,
+    what: &str,
+    report: &mut Report,
+) -> DbRead<T> {
+    let unreadable = |report: &mut Report, err: rusqlite::Error| {
+        report.warn(format!("paseo.db: cannot read {table} table ({err})"));
+        DbRead {
+            status: DbStatus::Unreadable,
+            records: Vec::new(),
+        }
+    };
+    let exists = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get::<_, i64>(0),
+    );
+    match exists {
+        Ok(1) => {}
+        Ok(_) => {
+            return DbRead {
+                status: DbStatus::MissingTable,
+                records: Vec::new(),
+            };
+        }
+        Err(err) => return unreadable(report, err),
+    }
+    let sql = format!("SELECT record_json FROM {table} ORDER BY rowid");
+    let mut statement = match conn.prepare(&sql) {
+        Ok(statement) => statement,
+        Err(err) => return unreadable(report, err),
+    };
+    let rows = match statement.query_map([], |row| row.get::<_, String>(0)) {
+        Ok(rows) => rows,
+        Err(err) => return unreadable(report, err),
+    };
+    let mut records = Vec::new();
+    let mut any = false;
+    for (index, row) in rows.enumerate() {
+        any = true;
+        let json = match row {
+            Ok(json) => json,
+            Err(err) => return unreadable(report, err),
+        };
+        let parsed = serde_json::from_str::<Value>(&json)
+            .map_err(|err| err.to_string())
+            .and_then(|value| serde_json::from_value::<T>(value).map_err(|err| err.to_string()));
+        match parsed {
+            Ok(record) => records.push(record),
+            Err(err) => report.skip(format!("{what} #{} in paseo.db: {err}", index + 1)),
+        }
+    }
+    DbRead {
+        status: if any { DbStatus::Rows } else { DbStatus::Empty },
+        records,
+    }
+}
+
+fn migrated_agents_marker(from: &Path) -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir(from)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("agents.migrated"))
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+fn migrated_workspaces_marker(from: &Path) -> Option<String> {
+    let projects = from.join("projects");
+    let mut names: Vec<String> = fs::read_dir(&projects)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("workspaces.") && name.contains("migrated"))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .next()
+        .map(|name| format!("projects/{name}"))
+}
+
+fn legacy_agents(from: &Path, report: &mut Report) -> io::Result<Vec<PaseoAgent>> {
     let mut by_id: BTreeMap<String, (String, PaseoAgent)> = BTreeMap::new();
     for path in agent_files(&from.join("agents"))? {
         let shown = shown_path(from, &path);
@@ -411,14 +627,7 @@ fn read_paseo(from: &Path, report: &mut Report) -> io::Result<Paseo> {
         };
         by_id.insert(kept.id.clone(), (kept_path, kept));
     }
-    let mut agents: Vec<PaseoAgent> = by_id.into_values().map(|(_, agent)| agent).collect();
-    agents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    Ok(Paseo {
-        projects,
-        workspaces,
-        labels,
-        agents,
-    })
+    Ok(by_id.into_values().map(|(_, agent)| agent).collect())
 }
 
 /// A registry file: a JSON array of records. A record that does not parse
@@ -535,7 +744,10 @@ fn import(store: &mut Store, paseo: Paseo, options: &Options, report: &mut Repor
             ));
         }
     }
-    let used: HashSet<&str> = workspaces.iter().map(|w| w.project_id.as_str()).collect();
+    let used: HashSet<&str> = workspaces
+        .iter()
+        .filter_map(|w| w.project_id.as_deref())
+        .collect();
 
     // Paseo's project id to Burrow's.
     let mut project_ids: HashMap<String, String> = HashMap::new();
@@ -580,10 +792,14 @@ fn import(store: &mut Store, paseo: Paseo, options: &Options, report: &mut Repor
             report.present(format!("workspace {id} {}", workspace.cwd));
             continue;
         }
-        let Some(project_id) = project_ids.get(&workspace.project_id) else {
+        let Some(reference) = workspace.project_id.as_deref() else {
+            report.skip(format!("workspace {id} {}: no project", workspace.cwd));
+            continue;
+        };
+        let Some(project_id) = project_ids.get(reference) else {
             report.skip(format!(
-                "workspace {id} {}: its project {} is not in projects.json",
-                workspace.cwd, workspace.project_id
+                "workspace {id} {}: its project {reference} is not in projects.json",
+                workspace.cwd
             ));
             continue;
         };
