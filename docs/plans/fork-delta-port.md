@@ -77,13 +77,9 @@ only sends `trackSteer: true` (and reads `waitingSteers` / calls `agent.steer.wi
 when it sees `server_info.features.steerTracking === true`; without the flag it keeps
 sending plain untracked steers, which stay on the immediate path.
 
-Permissions (exact, from fork `operation-permissions.ts`):
-- `agent.provider_subagents.clear.request`, `.archive.request`, `.control.request`:
-  `workspace.write`
-- `agent.steer.withdraw.request`: `workspace.write` + `hub.execute`
-- `checkout.commits.get.request`, `.graph.request`, `.file_diff.request`: `workspace.read`
-- `usage.list_reports.request`, `provider.usage.list.request`: `daemon.read`
-- Responses mirror their request's scope; list/timeline read scopes as fork.
+Permissions: N/A — burrow has no operation-permission table or non-owner sessions; all
+sessions are owners (`OWNER_PERMISSIONS` grants all permissions). Do not add permission
+rows or an authorization subsystem for this port.
 
 ### 2. Subscription/event additions
 
