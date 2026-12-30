@@ -18,6 +18,7 @@
 //! `extension_ui_response`. pi asks no permission before running tools.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use base64::Engine;
 use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer, TurnToken};
@@ -25,10 +26,30 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::bridge::BridgeDir;
 use crate::catalog;
+use crate::control::PiControlClient;
 use crate::history;
 use crate::process::Output;
 use crate::tools::{self, Call};
+
+/// One session's generated bridge extension and its control client.
+pub struct Bridge {
+    _dir: BridgeDir,
+    client: Arc<PiControlClient>,
+}
+
+impl Bridge {
+    pub fn new(dir: BridgeDir, client: Arc<PiControlClient>) -> Self {
+        Self { _dir: dir, client }
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.client.close();
+    }
+}
 
 /// The two ends of a pi process (or a test double).
 pub struct Transport {
@@ -118,6 +139,8 @@ pub struct Session<L: Launcher> {
     dialogs: HashMap<String, String>,
     /// The model pi runs, as `get_state` described it.
     model: Option<Value>,
+    /// The generated control extension, when this session has one.
+    bridge: Option<Bridge>,
 }
 
 impl<L: Launcher> Session<L> {
@@ -147,7 +170,13 @@ impl<L: Launcher> Session<L> {
             assistant_message: None,
             dialogs: HashMap::new(),
             model: None,
+            bridge: None,
         }
+    }
+
+    pub fn with_bridge(mut self, bridge: Bridge) -> Self {
+        self.bridge = Some(bridge);
+        self
     }
 
     fn emit(&self, event: ProviderEvent) {
@@ -206,6 +235,7 @@ impl<L: Launcher> Session<L> {
     /// Runs until shut down or pi can no longer be started.
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         if let Err(err) = self.start_process() {
+            self.bridge = None;
             self.emit(ProviderEvent::Exited {
                 error: Some(format!("could not start pi: {err}")),
             });
@@ -236,6 +266,7 @@ impl<L: Launcher> Session<L> {
         }
         // Dropping the transport closes pi's stdin: its orderly shutdown.
         self.transport = None;
+        self.bridge = None;
         self.emit(ProviderEvent::Exited { error: None });
     }
 

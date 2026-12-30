@@ -232,6 +232,7 @@ impl Provider for AntigravityProvider {
         Ok(ProviderSession {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 }

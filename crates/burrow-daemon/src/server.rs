@@ -47,6 +47,7 @@ impl Running {
 /// when this returns: connects queue in the backlog until the accept loop
 /// runs.
 pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
+    burrow_provider_pi::bridge::cleanup_stale_bridge_dirs();
     let identity = burrow_tls::Identity::kept_in(daemon.config.home.as_deref())?;
     let pin = identity.pin();
     let tls = Arc::new(burrow_tls::Server::new(identity)?);

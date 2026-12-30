@@ -175,7 +175,6 @@ pub const PORT_GATES: &[(&str, &[&str])] = &[
             feature::PROJECTED_SUBAGENT_TIMELINE,
         ],
     ),
-    ("unit 4b", &[feature::PROVIDER_SUBAGENT_CONTROL]),
     ("unit 5", &[feature::STEER_TRACKING]),
     (
         "unit 6",
@@ -234,6 +233,8 @@ pub const P0_FEATURES: &[&str] = &[
     feature::WORKSPACE_ARCHIVE_LIST,
     feature::ARCHIVE_HEADS,
     feature::WORKSPACE_RECOVERY,
+    // Fork-delta: Pi bridge loopback control channel (unit 4b).
+    feature::PROVIDER_SUBAGENT_CONTROL,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -313,6 +314,7 @@ mod tests {
         assert_eq!(payload["features"]["importSessionWorkspaceTarget"], true);
         assert_eq!(payload["features"]["importSessionSearch"], true);
         assert_eq!(payload["features"]["checkoutDiffAll"], true);
+        assert_eq!(payload["features"]["providerSubagentControl"], true);
         for queue in [
             "agentActiveTurnBehaviors",
             "nonAgentMessageQueue",
@@ -367,7 +369,6 @@ mod tests {
                     "projectedSubagentTimeline",
                 ],
             ),
-            ("unit 4b", &["providerSubagentControl"]),
             ("unit 5", &["steerTracking"]),
             (
                 "unit 6",
@@ -381,6 +382,6 @@ mod tests {
             .collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 11);
     }
 }

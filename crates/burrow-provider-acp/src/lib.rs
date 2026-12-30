@@ -416,6 +416,7 @@ impl Provider for AcpProvider {
         Ok(ProviderSession {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 

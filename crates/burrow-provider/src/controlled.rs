@@ -123,6 +123,7 @@ impl Provider for ControlledProvider {
         Ok(Session {
             commands,
             events: sent,
+            control: None,
         })
     }
 }

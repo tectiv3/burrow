@@ -246,6 +246,9 @@ pub struct Daemon {
     pub terminals: crate::terminals::Terminals,
     /// Working-tree diff subscriptions (`subscribe_checkout_diff_request`).
     pub diffs: crate::checkout_diff::Diffs,
+    /// Provider-subagent control metadata (populated by unit 4a's store;
+    /// consulted by `agent.provider_subagents.control.request`).
+    pub subagent_control_targets: crate::provider_subagents::SubagentControlTargets,
     /// One lock per checkout being archived or unarchived, by its folder.
     checkout_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Set by `restart_server_request`: the program stops as on SIGTERM,
@@ -323,6 +326,7 @@ impl Daemon {
             router: crate::router::Router::default(),
             terminals: crate::terminals::Terminals::default(),
             diffs: crate::checkout_diff::Diffs::default(),
+            subagent_control_targets: Default::default(),
             checkout_locks: Mutex::default(),
             restart: tokio::sync::Notify::new(),
             local_credential: crate::auth::new_credential(),

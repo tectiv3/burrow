@@ -85,6 +85,10 @@ async fn server_info_and_status_report_commit_without_new_features() {
         hello["features"].get("checkoutDiffAll"),
         Some(&Value::Bool(true))
     );
+    assert_eq!(
+        hello["features"].get("providerSubagentControl"),
+        Some(&Value::Bool(true))
+    );
 
     let response = request(
         &mut ws,
@@ -154,11 +158,6 @@ async fn new_request_kinds_are_unknown_schema_until_their_units_land() {
             "timeline",
             json!({"type": "agent.provider_subagents.timeline.get.request",
                    "parentAgentId": "p1", "subagentId": "c1"}),
-        ),
-        (
-            "control",
-            json!({"type": "agent.provider_subagents.control.request",
-                   "parentAgentId": "p1", "subagentId": "c1", "action": "stop"}),
         ),
         (
             "steer",

@@ -3,9 +3,10 @@
 //!
 //! Paseo also loads an extension of its own into pi, for its system prompt,
 //! MCP servers and rewind. Burrow's system prompt goes in with
-//! `--append-system-prompt` and it offers no rewind, so its extension only
-//! registers the session's MCP servers ([`MCP_EXTENSION`]). Dialogs of the
-//! user's own extensions become questions.
+//! `--append-system-prompt` and it offers no rewind, so its extensions are
+//! the MCP servers one ([`MCP_EXTENSION`]) and a per-session control-only
+//! bridge extension ([`bridge`]) serving the loopback control channel.
+//! Dialogs of the user's own extensions become questions.
 //!
 //! Set `BURROW_PI_TRACE=<dir>` to record every frame each session
 //! exchanges with pi as JSONL (`{"dir":"in"|"out","frame":...}`), the format
@@ -13,7 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod catalog;
+pub mod control;
 pub mod history;
 pub mod process;
 pub mod session;
@@ -24,13 +27,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use burrow_provider::{
-    Capabilities, McpServer, Model, Provider, ProviderError, ProviderInfo,
+    Capabilities, McpServer, Model, Provider, ProviderError, ProviderEvent, ProviderInfo,
     Session as ProviderSession, SessionSpec,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use crate::session::{Launcher, Session, Settings, Transport};
+use crate::control::{BridgeEvent, PiControlClient};
+use crate::session::{Bridge, Launcher, Session, Settings, Transport};
 
 /// How long reading pi's model catalog may take.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -68,6 +72,7 @@ impl PiProvider {
     /// Finds `pi` (or `binary`) and reads its version. `None` when it
     /// cannot be run.
     pub fn detect(binary: Option<&Path>) -> Option<Self> {
+        bridge::cleanup_stale_bridge_dirs();
         let binary = binary.map_or_else(|| PathBuf::from("pi"), Path::to_path_buf);
         let output = burrow_provider::withhold_password(&mut std::process::Command::new(&binary))
             .arg("--version")
@@ -208,6 +213,12 @@ impl Provider for PiProvider {
         let (events, event_rx) = mpsc::unbounded_channel();
         let mut env = spec.env.clone();
         let mut extensions = Vec::new();
+        let bridge_dir = bridge::BridgeDir::create().map_err(|error| ProviderError::Start {
+            provider: "pi".into(),
+            message: format!("could not create pi's control bridge: {error}"),
+        })?;
+        extensions.push(bridge_dir.extension().display().to_string());
+        let control = Arc::new(PiControlClient::new(bridge_dir.discovery().to_path_buf()));
         if !spec.mcp_servers.is_empty() {
             match self.mcp_extension() {
                 Ok(Some(path)) => {
@@ -239,11 +250,44 @@ impl Provider for PiProvider {
             append_system_prompt: spec.system_prompt.clone(),
             extensions,
         };
-        let session = Session::new(launcher, settings, spec.resume.clone(), events);
+        let event_client = control.clone();
+        let event_events = events.clone();
+        tokio::spawn(async move {
+            let (mut events, handle) = event_client.subscribe_events();
+            while let Some(event) = events.recv().await {
+                if event_client.is_closed() {
+                    break;
+                }
+                match BridgeEvent::parse(&event) {
+                    BridgeEvent::BackgroundWork { items } => {
+                        let running = items
+                            .iter()
+                            .filter(|item| {
+                                item["status"]
+                                    .as_str()
+                                    .is_none_or(|status| status == "running")
+                            })
+                            .count() as u64;
+                        let _ = event_events.send(ProviderEvent::BackgroundWork {
+                            running,
+                            wakes: false,
+                        });
+                    }
+                    BridgeEvent::EntryCapture { .. }
+                    | BridgeEvent::SubmittedUserEntry { .. }
+                    | BridgeEvent::SteerReleased { .. }
+                    | BridgeEvent::Other(_) => {}
+                }
+            }
+            handle.abort();
+        });
+        let session = Session::new(launcher, settings, spec.resume.clone(), events)
+            .with_bridge(Bridge::new(bridge_dir, control.clone()));
         tokio::spawn(session.run(command_rx));
         Ok(ProviderSession {
             commands,
             events: event_rx,
+            control: Some(control as Arc<dyn burrow_provider::SessionControl>),
         })
     }
 

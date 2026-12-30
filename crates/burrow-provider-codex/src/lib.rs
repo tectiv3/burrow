@@ -297,6 +297,7 @@ impl Provider for CodexProvider {
         Ok(ProviderSession {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 
