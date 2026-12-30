@@ -38,6 +38,7 @@ pub mod projection;
 pub mod push;
 mod reply_images;
 pub mod router;
+pub mod sandbox;
 pub mod schedules;
 pub mod seed;
 pub mod server;

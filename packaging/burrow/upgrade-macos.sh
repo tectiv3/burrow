@@ -5,12 +5,14 @@
 #
 #   upgrade-macos.sh <new burrow binary>
 #
-# It hands the work to a one-off launchd job in your login session, then
-# returns. The job waits until no agent is mid-turn (up to 30 minutes), stops
-# Burrow, keeps the old binary as burrow.prev, installs the new one, signs it,
-# starts Burrow again and checks it listens within 90 seconds, else puts
-# burrow.prev back. Its log is upgrade.log beside the binary, with how long
-# Burrow took to listen.
+# The macOS release archive carries paseo-ps beside burrow; both are staged
+# together and installed or rolled back together. It hands the work to a
+# one-off launchd job in your login session, then returns. The job waits until
+# no agent is mid-turn (up to 30 minutes), stops Burrow, keeps the old binary
+# as burrow.prev and helper as paseo-ps.prev, installs and signs the new
+# binary, starts Burrow again and checks it listens within 90 seconds, else
+# puts both backups back. Its log is upgrade.log beside the binary, with how
+# long Burrow took to listen.
 #
 # Signing is what keeps macOS's Local Network permission. macOS gives it to
 # a program by its signature, and an ad-hoc signature (what cargo and the
@@ -26,6 +28,7 @@
 #
 # Environment: BURROW_DIR (the binary's folder, default ~/burrow),
 # BURROW_HOME (the state folder, default ~/.burrow), BURROW_SIGN_IDENTITY,
+# BURROW_PS_HELPER (default paseo-ps beside the new binary),
 # BURROW_LISTEN_WAIT_SECONDS (default 90).
 set -u
 
@@ -41,11 +44,14 @@ LISTEN_WAIT_SECONDS=${BURROW_LISTEN_WAIT_SECONDS:-90}
 
 if [ "${1:-}" != "--job" ]; then
   new=${1:?usage: upgrade-macos.sh <new burrow binary>}
+  helper=${BURROW_PS_HELPER:-$(dirname "$new")/paseo-ps}
   "$new" --version >/dev/null || { echo "$new does not run" >&2; exit 1; }
+  [ -f "$helper" ] || { echo "$helper is missing: keep paseo-ps beside the new burrow binary" >&2; exit 1; }
   [ -f "$PLIST" ] || { echo "no $PLIST: install the launchd agent first" >&2; exit 1; }
   identity=${BURROW_SIGN_IDENTITY:-$(head -n 1 "$HOME/.config/burrow/sign-identity" 2>/dev/null)}
   [ -n "$identity" ] || echo "warning: no signing identity; macOS may ask again for Local Network access" >&2
   install -m 0755 "$new" "$DIR/burrow.new"
+  install -m 0755 "$helper" "$DIR/paseo-ps.new"
   install -m 0755 "$0" "$DIR/upgrade-job.sh"
   launchctl remove "$JOB" 2>/dev/null
   launchctl submit -l "$JOB" -- /usr/bin/env BURROW_DIR="$DIR" BURROW_HOME="$HOME_DIR" \
@@ -93,11 +99,17 @@ done
 say "stopping burrow"
 launchctl bootout "gui/$(id -u)/$LABEL"
 for _ in $(seq 1 30); do
-  pgrep -f "$DIR/burrow --listen" >/dev/null || break
+  pgrep -f "$DIR/burrow --listen" >/dev/null || pgrep -f "$DIR/burrow sandbox exec -- --listen" >/dev/null || break
   sleep 1
 done
 cp -p "$DIR/burrow" "$DIR/burrow.prev"
 install -m 0755 "$DIR/burrow.new" "$DIR/burrow"
+if [ -f "$DIR/paseo-ps" ]; then
+  cp -p "$DIR/paseo-ps" "$DIR/paseo-ps.prev"
+else
+  rm -f "$DIR/paseo-ps.prev"
+fi
+install -m 0755 "$DIR/paseo-ps.new" "$DIR/paseo-ps"
 if [ -n "${BURROW_SIGN_IDENTITY:-}" ]; then
   if codesign --force --sign "$BURROW_SIGN_IDENTITY" --identifier "$LABEL" "$DIR/burrow"; then
     say "signed as $LABEL"
@@ -117,6 +129,11 @@ fi
 say "burrow is not listening after ${waited}s (waited up to ${LISTEN_WAIT_SECONDS}s); putting burrow.prev back"
 launchctl bootout "gui/$(id -u)/$LABEL"
 cp -p "$DIR/burrow.prev" "$DIR/burrow"
+if [ -f "$DIR/paseo-ps.prev" ]; then
+  cp -p "$DIR/paseo-ps.prev" "$DIR/paseo-ps"
+else
+  rm -f "$DIR/paseo-ps"
+fi
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 if listening; then
   say "burrow.prev is back and listening after ${waited}s"

@@ -364,6 +364,7 @@ impl Daemon {
             self.config.hostname.clone(),
             &self.config.version,
         )
+        .with_commit(Some(env!("BURROW_COMMIT").to_string()))
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {

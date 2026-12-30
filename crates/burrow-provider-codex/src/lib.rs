@@ -36,6 +36,22 @@ use crate::session::{Launcher, Session, Settings, Transport};
 /// How long the startup catalog probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
+// Codex's own sandbox is also Seatbelt, which cannot nest inside the daemon's:
+// every command it ran would fail with sandbox_apply "Operation not permitted".
+// Under the daemon sandbox Codex runs with its sandbox off and keeps its
+// approvals.
+pub const SANDBOXED_CODEX_SANDBOX_MODE: &str = "danger-full-access";
+pub const READ_ONLY_SANDBOX_ERROR: &str = "Codex's read-only mode needs Codex's own sandbox, which cannot run inside the Burrow daemon sandbox. Use another mode, or turn the daemon sandbox off.";
+
+/// Codex's `read-only` mode asks Codex to apply its own Seatbelt policy,
+/// which cannot nest inside the daemon's sandbox.
+pub fn validate_mode_for(mode: &str, sandboxed: bool) -> Result<(), String> {
+    if sandboxed && mode == "read-only" {
+        return Err(READ_ONLY_SANDBOX_ERROR.into());
+    }
+    Ok(())
+}
+
 /// Makes the transport of a session that does not run `codex` itself.
 pub type Launch = Arc<dyn Fn() -> std::io::Result<Transport> + Send + Sync>;
 
@@ -260,7 +276,20 @@ impl Provider for CodexProvider {
         Some(burrow_provider::CliInfo::of(&self.binary, self.version()))
     }
 
+    fn validate_mode(&self, mode: &str) -> Result<(), String> {
+        validate_mode_for(mode, burrow_provider::sandbox::is_seatbelt_sandboxed())
+    }
+
     fn start(&self, spec: SessionSpec) -> Result<ProviderSession, ProviderError> {
+        let sandboxed = burrow_provider::sandbox::is_seatbelt_sandboxed();
+        if let Some(mode) = spec.mode_id.as_deref()
+            && let Err(message) = validate_mode_for(mode, sandboxed)
+        {
+            return Err(ProviderError::Start {
+                provider: "codex".into(),
+                message,
+            });
+        }
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
         let settings = Settings {
@@ -270,6 +299,7 @@ impl Provider for CodexProvider {
             thinking: spec.thinking_option_id.clone(),
             system_prompt: spec.system_prompt.clone(),
             mcp_servers: spec.mcp_servers.clone(),
+            sandboxed,
         };
         let catalog = self.catalog.clone();
         let resume = spec.resume.clone();
@@ -289,6 +319,7 @@ impl Provider for CodexProvider {
                         let name = format!("codex-{}.jsonl", uuid::Uuid::new_v4().simple());
                         dir.join(name)
                     }),
+                    sandboxed,
                 };
                 let session = Session::new(launcher, settings, resume, catalog, events);
                 tokio::spawn(session.run(command_rx));
@@ -352,12 +383,20 @@ struct CliLauncher {
     env: Vec<(String, String)>,
     unset: Vec<String>,
     trace: Option<PathBuf>,
+    sandboxed: bool,
 }
 
 impl Launcher for CliLauncher {
     fn launch(&mut self) -> std::io::Result<Transport> {
         let mut command = tokio::process::Command::new(&self.binary);
         command.arg("app-server");
+        if self.sandboxed {
+            // Command-line config outranks config.toml and every profile.
+            command.args([
+                "-c",
+                &format!("sandbox_mode=\"{SANDBOXED_CODEX_SANDBOX_MODE}\""),
+            ]);
+        }
         if self.cwd.is_dir() {
             command.current_dir(&self.cwd);
         }
@@ -378,6 +417,17 @@ impl Launcher for CliLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_mode_is_refused_only_inside_the_daemon_sandbox() {
+        assert!(validate_mode_for("read-only", true).is_err());
+        let error = validate_mode_for("read-only", true).unwrap_err();
+        assert!(error.contains("read-only mode"), "{error}");
+        assert!(validate_mode_for("read-only", false).is_ok());
+        for mode in ["auto", "auto-review", "full-access"] {
+            assert!(validate_mode_for(mode, true).is_ok(), "{mode}");
+        }
+    }
 
     #[test]
     fn a_thread_is_a_session_named_by_its_name_else_its_preview() {

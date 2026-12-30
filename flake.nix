@@ -68,7 +68,8 @@
             nativeBuildInputs = [
               pkgs.cmake
               pkgs.pkg-config
-            ];
+            ]
+            ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.clang;
             buildInputs =
               [ pkgs.aws-lc ]
               ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.apple-sdk;
@@ -76,6 +77,19 @@
             # Workspace tests spawn built binaries, git, and the fake-ssh
             # stand-in, so they are not hermetic in the Nix build sandbox.
             doCheck = false;
+
+            # The macOS ps helper is compiled beside the daemon by build.rs,
+            # under CARGO_TARGET_DIR and optionally a --target triple.
+            postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              target_dir="''${CARGO_TARGET_DIR:-target}"
+              helper="$target_dir/release/paseo-ps"
+              if [ ! -f "$helper" ]; then
+                helper="$(find "$target_dir" -type f -name paseo-ps | head -n 1)"
+              fi
+              test -n "$helper" || { echo "paseo-ps was not built under $target_dir" >&2; exit 1; }
+              mkdir -p "$out/bin"
+              install -m 0755 "$helper" "$out/bin/paseo-ps"
+            '';
 
             meta = {
               description = "Daemon that speaks the Paseo WebSocket protocol";
@@ -100,6 +114,7 @@
                 pkgs.pkg-config
                 # aws-lc-sys (via burrow-tls' aws-lc-rs) builds C with CMake.
                 pkgs.cmake
+                pkgs.clang
               ]
               ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.apple-sdk;
           };

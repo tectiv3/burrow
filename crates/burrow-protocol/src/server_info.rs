@@ -141,6 +141,9 @@ pub mod feature {
     /// archived workspace opened in Paseo's app says what unarchiving it
     /// takes, and does it.
     pub const WORKSPACE_RECOVERY: &str = "workspaceRecovery";
+    /// `daemon.get_status.response.sandbox`: Paseo 0.15.3's host settings
+    /// show the Seatbelt sandbox state from a host that says so.
+    pub const SANDBOX_STATUS: &str = "sandboxStatus";
 }
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -190,6 +193,7 @@ pub const P0_FEATURES: &[&str] = &[
     feature::WORKSPACE_ARCHIVE_LIST,
     feature::ARCHIVE_HEADS,
     feature::WORKSPACE_RECOVERY,
+    feature::SANDBOX_STATUS,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -201,6 +205,9 @@ pub struct ServerInfo {
     pub server_id: String,
     pub hostname: Option<String>,
     pub version: Option<String>,
+    /// Build commit reported by newer daemons, optional for older clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub permissions: Vec<String>,
     pub desktop_managed: bool,
     pub features: Map<String, Value>,
@@ -214,6 +221,7 @@ impl ServerInfo {
             server_id: server_id.into(),
             hostname,
             version: Some(version.to_string()),
+            commit: None,
             permissions: OWNER_PERMISSIONS.iter().map(|p| p.to_string()).collect(),
             desktop_managed: false,
             features: P0_FEATURES
@@ -221,6 +229,12 @@ impl ServerInfo {
                 .map(|name| (name.to_string(), Value::Bool(true)))
                 .collect(),
         }
+    }
+
+    /// The build commit this daemon runs, when known.
+    pub fn with_commit(mut self, commit: Option<String>) -> Self {
+        self.commit = commit;
+        self
     }
 
     /// The whole frame, ready to send.
@@ -253,6 +267,7 @@ mod tests {
         assert_eq!(payload["features"]["importSessionWorkspaceTarget"], true);
         assert_eq!(payload["features"]["importSessionSearch"], true);
         assert_eq!(payload["features"]["checkoutDiffAll"], true);
+        assert_eq!(payload["features"]["sandboxStatus"], true);
         for queue in [
             "agentActiveTurnBehaviors",
             "nonAgentMessageQueue",

@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -5,6 +6,77 @@ fn main() {
     let commit = commit();
     println!("cargo:rustc-env=BURROW_VERSION={}", version(&commit));
     println!("cargo:rustc-env=BURROW_COMMIT={commit}");
+    build_ps_helper();
+}
+
+/// The macOS stand-in for setuid `/bin/ps`, compiled beside the daemon. The
+/// launcher symlinks it into `$PASEO_HOME/bin/ps` and points
+/// `PASEO_PS_HELPER` at it; the daemon's process queries run it directly.
+fn build_ps_helper() {
+    if !matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos") | Ok("darwin")
+    ) {
+        return;
+    }
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let source = manifest.join("native/macos-ps.c");
+    println!("cargo:rerun-if-changed={}", source.display());
+    let target_arch =
+        std::env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH is set by Cargo");
+    let clang_arch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => panic!("unsupported macOS target architecture for paseo-ps: {other}"),
+    };
+    // OUT_DIR sits under target/<profile>/build (whose layout varies by
+    // Cargo version); the parent of that build directory is the profile
+    // directory the daemon binary is linked into.
+    let profile_dir = Path::new(&out_dir)
+        .ancestors()
+        .find(|path| path.file_name() == Some(std::ffi::OsStr::new("build")))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&out_dir));
+    let output = profile_dir.join("paseo-ps");
+
+    let mut compilers: Vec<std::ffi::OsString> = Vec::new();
+    if let Ok(target) = std::env::var("TARGET") {
+        let key = format!("CC_{}", target.replace('-', "_"));
+        if let Some(cc) = std::env::var_os(&key).filter(|c| !c.is_empty()) {
+            compilers.push(cc);
+        }
+    }
+    if let Some(cc) = std::env::var_os("CC").filter(|c| !c.is_empty()) {
+        compilers.push(cc);
+    }
+    compilers.push("/usr/bin/clang".into());
+    compilers.push("clang".into());
+    let mut failures = Vec::new();
+    for compiler in compilers {
+        match Command::new(&compiler)
+            .args(["-O2", "-Wall", "-Wextra", "-arch", clang_arch, "-o"])
+            .arg(&output)
+            .arg(&source)
+            .output()
+        {
+            Ok(result) if result.status.success() => {
+                println!("cargo:rustc-env=BURROW_PS_HELPER={}", output.display());
+                return;
+            }
+            Ok(result) => failures.push(format!(
+                "{}: {}",
+                compiler.to_string_lossy(),
+                String::from_utf8_lossy(&result.stderr).trim()
+            )),
+            Err(error) => failures.push(format!("{}: {error}", compiler.to_string_lossy())),
+        }
+    }
+    panic!(
+        "could not compile native/macos-ps.c: {}",
+        failures.join("; ")
+    );
 }
 
 /// What --version and About show: `0.2.0 (<commit>)` for a release, and

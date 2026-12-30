@@ -25,8 +25,9 @@ use base64::Engine;
 use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer, TurnToken};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
+use crate::SANDBOXED_CODEX_SANDBOX_MODE;
 use crate::background::{self, Background, Step};
 use crate::catalog::{self, Catalog};
 use crate::process::Output;
@@ -76,25 +77,42 @@ pub struct Settings {
     pub thinking: Option<String>,
     pub system_prompt: Option<String>,
     pub mcp_servers: Vec<burrow_provider::McpServer>,
+    /// Whether the daemon runs under the Seatbelt sandbox, captured at
+    /// session start so tests can set it without mutating the process env.
+    pub sandboxed: bool,
 }
 
 impl Settings {
     /// The thread's `config` overrides: its MCP servers beside the user's
-    /// own, as Paseo's `buildCodexInnerConfig` sets them.
+    /// own, as Paseo's `buildCodexInnerConfig` sets them. Under the daemon
+    /// sandbox, `sandbox_mode` is forced there too, and any workspace-write
+    /// override is dropped because Codex's sandbox cannot nest.
     fn thread_config(&self) -> Option<Value> {
-        if self.mcp_servers.is_empty() {
+        let sandboxed = self.sandboxed;
+        if self.mcp_servers.is_empty() && !sandboxed {
             return None;
         }
-        let servers: serde_json::Map<String, Value> = (self.mcp_servers.iter())
-            .map(|server| {
-                let headers: serde_json::Map<String, Value> = (server.headers.iter())
-                    .map(|(name, value)| (name.clone(), value.clone().into()))
-                    .collect();
-                let config = json!({"url": server.url, "http_headers": headers});
-                (server.name.clone(), config)
-            })
-            .collect();
-        Some(json!({"mcp_servers": servers}))
+        let mut config = serde_json::Map::new();
+        if !self.mcp_servers.is_empty() {
+            let servers: serde_json::Map<String, Value> = (self.mcp_servers.iter())
+                .map(|server| {
+                    let headers: serde_json::Map<String, Value> = (server.headers.iter())
+                        .map(|(name, value)| (name.clone(), value.clone().into()))
+                        .collect();
+                    let entry = json!({"url": server.url, "http_headers": headers});
+                    (server.name.clone(), entry)
+                })
+                .collect();
+            config.insert("mcp_servers".into(), Value::Object(servers));
+        }
+        if sandboxed {
+            config.insert(
+                "sandbox_mode".into(),
+                Value::String(SANDBOXED_CODEX_SANDBOX_MODE.into()),
+            );
+            config.remove("sandbox_workspace_write");
+        }
+        Some(Value::Object(config))
     }
 }
 
@@ -634,6 +652,11 @@ impl<L: Launcher> Session<L> {
             }
             Command::Interrupt { expected } => self.interrupt(expected),
             Command::SetMode(mode) => {
+                if let Err(error) = crate::validate_mode_for(&mode, self.settings.sandboxed) {
+                    error!(mode, %error, "refusing Codex mode change under the daemon sandbox");
+                    self.open_failed = Some(error);
+                    return;
+                }
                 if !catalog::known_mode(&mode) {
                     warn!(mode, "not a Codex mode; turns run as auto");
                 }
@@ -685,10 +708,15 @@ impl<L: Launcher> Session<L> {
     /// `turn/start`, as Paseo's `buildTurnStartParams` builds it.
     fn send_turn_start(&mut self, input: Vec<Value>) {
         let preset = catalog::preset(self.mode());
-        let native_type = catalog::sandbox_policy_type(preset.sandbox);
+        let sandbox_mode = if self.settings.sandboxed {
+            SANDBOXED_CODEX_SANDBOX_MODE
+        } else {
+            preset.sandbox
+        };
+        let native_type = catalog::sandbox_policy_type(sandbox_mode);
         let sandbox = match &self.sandbox {
             Some(resolved) if resolved["type"] == native_type => resolved.clone(),
-            _ => catalog::sandbox_policy(preset.sandbox),
+            _ => catalog::sandbox_policy(sandbox_mode),
         };
         let mut params = json!({
             "threadId": self.thread,
@@ -1222,11 +1250,16 @@ impl<L: Launcher> Session<L> {
     /// `thread/start` (Paseo's `buildThreadStartRequest`).
     fn start_thread(&mut self) {
         let preset = catalog::preset(self.mode());
+        let sandbox = if self.settings.sandboxed {
+            SANDBOXED_CODEX_SANDBOX_MODE
+        } else {
+            preset.sandbox
+        };
         let mut params = json!({
             "model": self.model,
             "cwd": self.cwd(),
             "approvalPolicy": preset.approval_policy,
-            "sandbox": preset.sandbox,
+            "sandbox": sandbox,
         });
         if let Some(prompt) = &self.settings.system_prompt {
             params["developerInstructions"] = prompt.clone().into();

@@ -185,18 +185,23 @@ async fn status(daemon: &Daemon, request_id: &str) -> Value {
     let program = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
+    let env = crate::sandbox::env_map();
+    let home = crate::sandbox::user_home_from(&env);
+    let sandbox = crate::sandbox::status::read_sandbox_report(&env, &home.to_string_lossy());
     session(
         "daemon.get_status.response",
         json!({
             "requestId": request_id,
             "serverId": daemon.config.server_id,
             "version": daemon.config.version,
+            "commit": env!("BURROW_COMMIT"),
             "pid": std::process::id(),
             "nodePath": program,
             "startedAt": daemon.started_at,
             "listen": daemon.local_endpoint.get(),
             "relay": null,
             "providers": providers,
+            "sandbox": sandbox,
         }),
     )
 }
