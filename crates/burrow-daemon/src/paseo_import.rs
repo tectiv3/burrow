@@ -788,6 +788,7 @@ fn import_agent(
         id: id.clone(),
         provider: agent.provider.clone(),
         cwd: agent.cwd.clone(),
+        working_checkout: None,
         workspace_id,
         model: config.and_then(|c| c.model.clone()),
         features: Some(Vec::new()),
@@ -806,6 +807,7 @@ fn import_agent(
             .or_else(|| info.default_mode_id.clone()),
         available_modes: modes(info),
         pending_permissions: Vec::new(),
+        waiting_steers: None,
         persistence,
         runtime_info: agent.runtime_info.clone(),
         last_usage: None,
@@ -819,6 +821,7 @@ fn import_agent(
         // Filled from the imported timeline when Burrow next starts.
         last_reply_preview: None,
         background_work: None,
+        subagents: None,
         waiting_on: None,
         cli: None,
         last_activity_at: None,

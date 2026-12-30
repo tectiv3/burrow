@@ -850,7 +850,7 @@ fn finish_turn(
                 agent_id,
                 None,
                 json!({"type": "assistant_message", "text": format!("[System Error] {}", parts.join("\n\n")),
-                       "messageId": format!("{turn_id}:error")}),
+                       "messageId": format!("{turn_id}:error"), "systemError": true}),
             );
             let mut event = json!({"type": "turn_failed", "provider": provider,
                                    "turnId": turn_id, "error": error});
@@ -1041,7 +1041,7 @@ pub(super) fn abandon_turn(daemon: &Daemon, agent_id: &str, live: &Live, turn_id
         None,
         json!({"type": "assistant_message",
                "text": format!("[System Error] The prompt was not delivered: {reason}"),
-               "messageId": format!("{turn_id}:error")}),
+               "messageId": format!("{turn_id}:error"), "systemError": true}),
     );
     update(daemon, agent_id, |agent| {
         if agent

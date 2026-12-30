@@ -20,6 +20,9 @@ use crate::store::{Store, StoreEvent};
 /// 6797 so both can run on one host.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:6797";
 
+/// The commit this build was made from, or `"unknown"` when absent.
+pub const BUILD_COMMIT: &str = env!("BURROW_COMMIT");
+
 /// Store events a connection may fall behind by before it is dropped (it
 /// reconnects and resynchronizes from its cursors).
 const EVENT_BACKLOG: usize = 4096;
@@ -364,6 +367,7 @@ impl Daemon {
             self.config.hostname.clone(),
             &self.config.version,
         )
+        .with_commit(BUILD_COMMIT)
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {

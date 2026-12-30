@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use burrow_protocol::daemon_status::{SandboxMode, SandboxStatus};
 use burrow_protocol::envelope::session;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -191,14 +192,37 @@ async fn status(daemon: &Daemon, request_id: &str) -> Value {
             "requestId": request_id,
             "serverId": daemon.config.server_id,
             "version": daemon.config.version,
+            "commit": crate::daemon::BUILD_COMMIT,
             "pid": std::process::id(),
             "nodePath": program,
             "startedAt": daemon.started_at,
             "listen": daemon.local_endpoint.get(),
             "relay": null,
             "providers": providers,
+            "sandbox": sandbox_status(),
         }),
     )
+}
+
+/// What `daemon.get_status` reports about the sandbox until the sandbox
+/// module reads its config: off, with the config path it would read.
+fn sandbox_status() -> SandboxStatus {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let config_file = xdg
+        .unwrap_or_else(|| home.join(".config"))
+        .join("paseo")
+        .join("sandbox.json");
+    SandboxStatus {
+        mode: SandboxMode::Off,
+        hash: None,
+        config_file: config_file.display().to_string(),
+        config: None,
+        config_error: None,
+        restart_required: false,
+    }
 }
 
 /// `list_provider_models_response`: the provider's models as the providers

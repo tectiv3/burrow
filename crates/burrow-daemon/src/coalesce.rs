@@ -6,9 +6,9 @@
 //! at once; later ones wait for a single trailing 60 ms timer. A tool call
 //! reaching a terminal status flushes at once, and so does any other event
 //! (the caller flushes before it), which keeps ordering. On flush, adjacent
-//! text entries with the same type, turn and `messageId` are concatenated;
-//! each resulting entry becomes one row with its own seq. Empty text is
-//! dropped.
+//! text entries with the same type, turn and `messageId` are concatenated
+//! (except system error rows); each resulting entry becomes one row with its
+//! own seq. Empty text is dropped.
 //!
 //! Unlike Paseo's, a timer's flush keeps back an image a reply is in the
 //! middle of writing: it has to be whole for its file to be kept
@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tokio::time::Instant;
+
+use crate::timeline::is_system_error;
 
 pub const WINDOW: Duration = Duration::from_millis(60);
 
@@ -141,6 +143,8 @@ impl Coalescer {
                 && last.item["type"] == entry.item["type"]
                 && last.turn == entry.turn
                 && last.item.get("messageId") == entry.item.get("messageId")
+                && !is_system_error(&last.item)
+                && !is_system_error(&entry.item)
             {
                 let joined = format!(
                     "{}{}",
@@ -255,6 +259,28 @@ mod tests {
         let joined = c.take(soon + WINDOW);
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].item["text"], "bc");
+    }
+
+    #[test]
+    fn system_error_rows_do_not_merge_with_text() {
+        let start = Instant::now();
+        let mut c = Coalescer::default();
+        c.push(
+            Some("t".into()),
+            json!({"type": "assistant_message", "text": "Hel", "messageId": "m1"}),
+            start,
+        );
+        c.push(
+            Some("t".into()),
+            json!({"type": "assistant_message", "text": " boom",
+                   "messageId": "m1", "systemError": true}),
+            start,
+        );
+        let rows = c.take(start);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].item["text"], "Hel");
+        assert_eq!(rows[1].item["text"], " boom");
+        assert_eq!(rows[1].item["systemError"], true);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use burrow_protocol::timeline::{SeqRange, TimelineEntry};
 use serde_json::{Map, Value};
 
-use crate::timeline::{Row, continues_turn_of};
+use crate::timeline::{Row, continues_turn_of, is_system_error};
 
 const ASSISTANT_MERGE: &str = "assistant_merge";
 const REASONING_MERGE: &str = "reasoning_merge";
@@ -455,10 +455,15 @@ pub fn merge_tool_calls(existing: &Value, incoming: &Value) -> Value {
 /// `entry` run on from `previous` ([`Projection::continued_by`]), when both
 /// are chunks of one assistant message or one reasoning block: of one turn,
 /// and for an assistant message the same message id when the later chunk
-/// has one.
+/// has one, and neither a system error row.
 fn merge_text(previous: &TimelineEntry, entry: &TimelineEntry) -> Option<TimelineEntry> {
     let kind = previous.item["type"].as_str()?;
     if entry.item["type"] != kind || previous.turn_id != entry.turn_id {
+        return None;
+    }
+    if kind == "assistant_message"
+        && (is_system_error(&previous.item) || is_system_error(&entry.item))
+    {
         return None;
     }
     let text = format!(
@@ -478,6 +483,13 @@ fn merge_text(previous: &TimelineEntry, entry: &TimelineEntry) -> Option<Timelin
                 && id.as_str() != Some("")
             {
                 item["messageId"] = id.clone();
+            }
+            if let Some(flag) = previous
+                .item
+                .get("systemError")
+                .or_else(|| entry.item.get("systemError"))
+            {
+                item["systemError"] = flag.clone();
             }
             (item, ASSISTANT_MERGE)
         }
@@ -616,6 +628,31 @@ mod tests {
             .map(|e| e.item["text"].as_str().unwrap())
             .collect();
         assert_eq!(texts, ["a", "b", "cd", "e"]);
+    }
+
+    #[test]
+    fn system_error_rows_never_merge_and_keep_the_flag() {
+        let message = |id: &str, chunk: &str, error: bool| {
+            json!({"type": "assistant_message", "text": chunk,
+                   "messageId": id, "systemError": error})
+        };
+        let projection = Projection::new(&rows(&[
+            (message("m1", "Hel", false), T),
+            (message("m1", "[System Error] boom", true), T),
+            (message("m1", "lo", false), T),
+        ]));
+        let texts: Vec<&str> = (projection.entries().iter())
+            .map(|e| e.item["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["Hel", "[System Error] boom", "lo"]);
+        assert_eq!(projection.entries()[1].item["systemError"], true);
+
+        let plain = json!({"type": "assistant_message", "text": "a",
+            "messageId": "m2", "systemError": false});
+        let next = json!({"type": "assistant_message", "text": "b", "messageId": "m2"});
+        let merged = Projection::new(&rows(&[(plain, T), (next, T)]));
+        assert_eq!(merged.entries().len(), 1);
+        assert_eq!(merged.entries()[0].item["systemError"], false);
     }
 
     /// Paseo 0.21.5's `timeline-projection.test.ts`: a steer or a notice that

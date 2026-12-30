@@ -658,7 +658,8 @@ pub(crate) fn reply_text(rows: &[crate::timeline::Row]) -> String {
 /// Paseo's `readLastAssistantMessage` reads one (`assistant-message.ts` at
 /// v0.19.1): back to the latest assistant message, its chunks while they
 /// are of the same turn and message (a notice between two chunks of one
-/// message id does not part them), whatever came after it.
+/// message id does not part them; neither does a system error row join a
+/// reply), whatever came after it.
 pub(crate) fn last_reply(rows: &[crate::timeline::Row], upto: Option<u64>) -> Option<String> {
     let reply = |row: &crate::timeline::Row| row.item["type"] == "assistant_message";
     let message = |row: &crate::timeline::Row| row.item["messageId"].as_str().map(str::to_string);
@@ -669,6 +670,8 @@ pub(crate) fn last_reply(rows: &[crate::timeline::Row], upto: Option<u64>) -> Op
         if let Some(later) = next {
             let continues = reply(row)
                 && row.turn_id == later.turn_id
+                && !crate::timeline::is_system_error(&row.item)
+                && !crate::timeline::is_system_error(&later.item)
                 && (message(later).is_none() || message(later) == message(row));
             if !continues {
                 let notice = row.item["type"] == "notification"
@@ -747,6 +750,7 @@ fn unarchive(daemon: &Daemon, agent_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn titles_follow_paseo() {
@@ -757,6 +761,37 @@ mod tests {
         let long = "x".repeat(80);
         assert_eq!(derive_title(&long).unwrap().len(), 60);
         assert_eq!(derive_title("   \n "), None);
+    }
+
+    fn reply_row(seq: u64, text: &str, system_error: Option<bool>) -> crate::timeline::Row {
+        let mut item = json!({"type": "assistant_message", "text": text, "messageId": "m1"});
+        if let Some(flag) = system_error {
+            item["systemError"] = flag.into();
+        }
+        crate::timeline::Row {
+            seq,
+            provider: "echo".into(),
+            item,
+            turn_id: Some("t".into()),
+            timestamp: String::new(),
+        }
+    }
+
+    #[test]
+    fn system_error_rows_do_not_join_a_reply() {
+        let after = vec![
+            reply_row(1, "Hel", None),
+            reply_row(2, "[System Error] boom", Some(true)),
+        ];
+        assert_eq!(
+            last_reply(&after, None).as_deref(),
+            Some("[System Error] boom")
+        );
+        let before = vec![
+            reply_row(1, "[System Error] boom", Some(true)),
+            reply_row(2, "ok", None),
+        ];
+        assert_eq!(last_reply(&before, None).as_deref(), Some("ok"));
     }
 
     #[test]

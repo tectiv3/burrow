@@ -70,6 +70,7 @@ pub const KINDS: &[&str] = &[
     "refresh_providers_snapshot_request",
     "list_commands_request",
     "agent.provider.switch.request",
+    burrow_protocol::steer::WITHDRAW_REQUEST,
     queue::WITHDRAW_REQUEST,
     queue::PROMOTE_REQUEST,
 ];
@@ -324,6 +325,10 @@ struct SendRequest {
     /// Paseo 0.13: the mode to switch the agent to before the prompt.
     #[serde(default)]
     session_mode: Option<String>,
+    /// Track this steer in `waitingSteers` until the provider reads it;
+    /// requires `messageId`.
+    #[serde(default)]
+    track_steer: Option<bool>,
 }
 
 /// `AgentActiveTurnBehaviorSchema` (`messages.ts:1472` at v0.19.1).
@@ -731,6 +736,9 @@ pub fn handle(
         }
         "send_agent_message_request" => {
             let request: SendRequest = parse(message)?;
+            if request.track_steer == Some(true) && request.message_id.is_none() {
+                return None;
+            }
             spawn(Box::pin(async move {
                 // As Paseo 0.18: a mode the agent cannot take fails the
                 // send, and one it can is the agent's when the prompt's

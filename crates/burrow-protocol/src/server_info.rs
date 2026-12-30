@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 
 use crate::PROTOCOL_VERSION;
 
+pub use crate::daemon_status::{SandboxConfig, SandboxMode, SandboxStatus};
+
 /// Every permission a session can hold. An owner (no password, or the right
 /// one) holds all of them.
 pub const OWNER_PERMISSIONS: &[&str] = &[
@@ -141,7 +143,49 @@ pub mod feature {
     /// archived workspace opened in Paseo's app says what unarchiving it
     /// takes, and does it.
     pub const WORKSPACE_RECOVERY: &str = "workspaceRecovery";
+
+    // Fork-delta features. Each is advertised only when its port unit has
+    // landed its handler; see [`PORT_GATES`].
+    pub const PROVIDER_SUBAGENTS: &str = "providerSubagents";
+    pub const PROVIDER_SUBAGENT_NESTING: &str = "providerSubagentNesting";
+    pub const PROVIDER_SUBAGENT_CLEAR: &str = "providerSubagentClear";
+    pub const PROVIDER_SUBAGENT_ARCHIVE: &str = "providerSubagentArchive";
+    pub const PROVIDER_SUBAGENT_CONTROL: &str = "providerSubagentControl";
+    pub const PROJECTED_SUBAGENT_TIMELINE: &str = "projectedSubagentTimeline";
+    pub const STEER_TRACKING: &str = "steerTracking";
+    pub const COMMIT_GRAPH: &str = "commitGraph";
+    pub const SANDBOX_STATUS: &str = "sandboxStatus";
+    pub const USAGE_SOURCES: &str = "usageSources";
+    pub const PROVIDER_USAGE_LIST: &str = "providerUsageList";
+    pub const USAGE_REPORT_UPDATES: &str = "usageReportUpdates";
 }
+
+/// The fork-delta feature flags each port unit owns and advertises once its
+/// handler is implemented. None of these is in [`P0_FEATURES`] yet.
+pub const PORT_GATES: &[(&str, &[&str])] = &[
+    ("unit 2", &[feature::SANDBOX_STATUS]),
+    ("unit 3", &[feature::COMMIT_GRAPH]),
+    (
+        "unit 4a",
+        &[
+            feature::PROVIDER_SUBAGENTS,
+            feature::PROVIDER_SUBAGENT_NESTING,
+            feature::PROVIDER_SUBAGENT_CLEAR,
+            feature::PROVIDER_SUBAGENT_ARCHIVE,
+            feature::PROJECTED_SUBAGENT_TIMELINE,
+        ],
+    ),
+    ("unit 4b", &[feature::PROVIDER_SUBAGENT_CONTROL]),
+    ("unit 5", &[feature::STEER_TRACKING]),
+    (
+        "unit 6",
+        &[
+            feature::USAGE_SOURCES,
+            feature::PROVIDER_USAGE_LIST,
+            feature::USAGE_REPORT_UPDATES,
+        ],
+    ),
+];
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
 /// removing projects, and adding workspaces.
@@ -201,6 +245,10 @@ pub struct ServerInfo {
     pub server_id: String,
     pub hostname: Option<String>,
     pub version: Option<String>,
+    /// Build commit reported by the daemon, absent on a daemon from before
+    /// the fork's `commit` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub permissions: Vec<String>,
     pub desktop_managed: bool,
     pub features: Map<String, Value>,
@@ -214,6 +262,7 @@ impl ServerInfo {
             server_id: server_id.into(),
             hostname,
             version: Some(version.to_string()),
+            commit: None,
             permissions: OWNER_PERMISSIONS.iter().map(|p| p.to_string()).collect(),
             desktop_managed: false,
             features: P0_FEATURES
@@ -221,6 +270,17 @@ impl ServerInfo {
                 .map(|name| (name.to_string(), Value::Bool(true)))
                 .collect(),
         }
+    }
+
+    /// Reports the build commit; blank or missing commits are `"unknown"`.
+    pub fn with_commit(mut self, commit: impl AsRef<str>) -> Self {
+        let commit = commit.as_ref().trim();
+        self.commit = Some(if commit.is_empty() {
+            "unknown".to_string()
+        } else {
+            commit.to_string()
+        });
+        self
     }
 
     /// The whole frame, ready to send.
@@ -270,5 +330,57 @@ mod tests {
             assert_eq!(payload["features"][archive], true, "{archive}");
         }
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
+        assert!(payload.as_object().unwrap().get("commit").is_none());
+        assert!(payload["features"].get("commitGraph").is_none());
+        for flag in PORT_GATES.iter().flat_map(|(_, flags)| flags.iter()) {
+            assert!(
+                payload["features"].get(flag).is_none(),
+                "{flag} must not be advertised before its unit lands"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_serializes_when_present_and_unknown_when_blank() {
+        let frame = ServerInfo::new("srv", None, "0.1.0")
+            .with_commit("abc123")
+            .frame();
+        assert_eq!(frame["message"]["payload"]["commit"], "abc123");
+        let frame = ServerInfo::new("srv", None, "0.1.0")
+            .with_commit("  ")
+            .frame();
+        assert_eq!(frame["message"]["payload"]["commit"], "unknown");
+    }
+
+    #[test]
+    fn port_gates_map_every_new_flag_to_exactly_one_unit() {
+        let expected: &[(&str, &[&str])] = &[
+            ("unit 2", &["sandboxStatus"]),
+            ("unit 3", &["commitGraph"]),
+            (
+                "unit 4a",
+                &[
+                    "providerSubagents",
+                    "providerSubagentNesting",
+                    "providerSubagentClear",
+                    "providerSubagentArchive",
+                    "projectedSubagentTimeline",
+                ],
+            ),
+            ("unit 4b", &["providerSubagentControl"]),
+            ("unit 5", &["steerTracking"]),
+            (
+                "unit 6",
+                &["usageSources", "providerUsageList", "usageReportUpdates"],
+            ),
+        ];
+        assert_eq!(PORT_GATES, expected);
+        let mut seen: Vec<&str> = PORT_GATES
+            .iter()
+            .flat_map(|(_, flags)| flags.iter().copied())
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 12);
     }
 }

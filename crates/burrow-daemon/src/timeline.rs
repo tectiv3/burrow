@@ -321,6 +321,12 @@ fn continues_turn(previous: &Row, next: &Row) -> bool {
     )
 }
 
+/// A daemon-written `assistant_message` error row (`systemError`). It never
+/// continues a reply (`assistant-message.ts:10-16`).
+pub(crate) fn is_system_error(item: &Value) -> bool {
+    item["systemError"].as_bool() == Some(true)
+}
+
 /// [`continues_turn`] by turn ids and the later item.
 pub(crate) fn continues_turn_of(previous: Option<&str>, next: Option<&str>, item: &Value) -> bool {
     match (previous, next) {
