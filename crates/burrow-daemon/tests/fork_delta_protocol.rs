@@ -180,8 +180,6 @@ async fn new_request_kinds_are_unknown_schema_until_their_units_land() {
             json!({"type": "checkout.commits.file_diff.request", "cwd": "/tmp",
                    "sha": "a".repeat(40), "path": "a.txt"}),
         ),
-        ("reports", json!({"type": "usage.list_reports.request"})),
-        ("legacy", json!({"type": "provider.usage.list.request"})),
     ];
     for (id, message) in requests {
         let response = request(&mut ws, id, message.clone()).await;

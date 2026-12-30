@@ -1,0 +1,8 @@
+// A turn whose app-server reports account rate limits mid-turn.
+{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"Say hi"}}}
+{"dir":"in","frame":{"method":"turn/start","params":{"threadId":"thr-1","input":[{"type":"text","text":"Say hi","text_elements":[]}],"approvalPolicy":"on-request","sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false},"approvalsReviewer":"user","model":"gpt-6-luna","effort":"medium","serviceTier":"default","collaborationMode":{"mode":"default","settings":{"model":"gpt-6-luna","reasoning_effort":"medium"}},"cwd":"/home/user/repo"}}}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-a","items":[],"status":"inProgress","error":null}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","items":[],"status":"inProgress","error":null}}}}
+{"dir":"out","frame":{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","planType":"pro","primary":{"usedPercent":41,"windowDurationMins":300,"resetsAt":1795725600},"credits":{"balance":"19.5"}}}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-a","items":[],"status":"completed","error":null}}}}

@@ -361,6 +361,26 @@ fn permissions(events: &[ProviderEvent]) -> Vec<(String, Value)> {
 }
 
 #[tokio::test]
+async fn rate_limit_notifications_observe_usage() {
+    let events = play(include_str!("fixtures/rate_limits.jsonl"), None).await;
+    let observed = events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::UsageObserved {
+                source_id,
+                observation,
+            } if source_id == "codex" => Some(observation.clone()),
+            _ => None,
+        })
+        .expect("a usage observation");
+    assert_eq!(observed["planLabel"], "pro");
+    assert_eq!(observed["windows"][0]["id"], "five_hour");
+    assert_eq!(observed["windows"][0]["usedPct"], 41);
+    assert_eq!(observed["balances"][0]["id"], "credits");
+    assert_eq!(observed["balances"][0]["remaining"], 19.5);
+}
+
+#[tokio::test]
 async fn a_text_turn_streams_once() {
     let e = play(include_str!("fixtures/text_turn.jsonl"), None).await;
     assert!(matches!(

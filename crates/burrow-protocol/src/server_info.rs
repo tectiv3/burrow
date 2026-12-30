@@ -177,14 +177,6 @@ pub const PORT_GATES: &[(&str, &[&str])] = &[
     ),
     ("unit 4b", &[feature::PROVIDER_SUBAGENT_CONTROL]),
     ("unit 5", &[feature::STEER_TRACKING]),
-    (
-        "unit 6",
-        &[
-            feature::USAGE_SOURCES,
-            feature::PROVIDER_USAGE_LIST,
-            feature::USAGE_REPORT_UPDATES,
-        ],
-    ),
 ];
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -234,6 +226,10 @@ pub const P0_FEATURES: &[&str] = &[
     feature::WORKSPACE_ARCHIVE_LIST,
     feature::ARCHIVE_HEADS,
     feature::WORKSPACE_RECOVERY,
+    // Unit 6's three usage sources and live usage-report updates.
+    feature::USAGE_SOURCES,
+    feature::PROVIDER_USAGE_LIST,
+    feature::USAGE_REPORT_UPDATES,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -329,6 +325,9 @@ mod tests {
         ] {
             assert_eq!(payload["features"][archive], true, "{archive}");
         }
+        for usage in ["usageSources", "providerUsageList", "usageReportUpdates"] {
+            assert_eq!(payload["features"][usage], true, "{usage}");
+        }
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
         assert!(payload.as_object().unwrap().get("commit").is_none());
         assert!(payload["features"].get("commitGraph").is_none());
@@ -369,10 +368,6 @@ mod tests {
             ),
             ("unit 4b", &["providerSubagentControl"]),
             ("unit 5", &["steerTracking"]),
-            (
-                "unit 6",
-                &["usageSources", "providerUsageList", "usageReportUpdates"],
-            ),
         ];
         assert_eq!(PORT_GATES, expected);
         let mut seen: Vec<&str> = PORT_GATES
@@ -381,6 +376,10 @@ mod tests {
             .collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 9);
+        for flag in ["usageSources", "providerUsageList", "usageReportUpdates"] {
+            assert!(P0_FEATURES.contains(&flag), "{flag} must be advertised");
+            assert!(!seen.contains(&flag), "{flag} must leave PORT_GATES");
+        }
     }
 }

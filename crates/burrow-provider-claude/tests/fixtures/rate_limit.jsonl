@@ -1,0 +1,8 @@
+// Claude's per-query rate_limit_event: windows become a usage observation, and a rejected status names the turn's failure code.
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Read the brief"}}}
+{"dir":"in","frame":{"type":"user","session_id":"sess-1"}}
+{"dir":"out","frame":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"seven_day","utilization":0.9,"resetsAt":1795917600,"unifiedWindows":{"five_hour":{"utilization":0.73,"resetsAt":1795725600},"seven_day":{"utilization":0.9,"resetsAt":1795917600}}},"session_id":"sess-1"}}
+{"dir":"out","frame":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"},"session_id":"sess-1"}}
+{"dir":"out","frame":{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Rate limited"],"session_id":"sess-1","usage":{}}}
