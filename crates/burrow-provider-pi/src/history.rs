@@ -128,6 +128,10 @@ fn branch(text: &str) -> Vec<Value> {
     path
 }
 
+fn history_content(content: Option<&Value>) -> String {
+    content.map(user_text).unwrap_or_default()
+}
+
 /// The text blocks of a user or custom message, joined.
 pub fn user_text(content: &Value) -> String {
     match content {
@@ -163,6 +167,7 @@ pub fn parse(text: &str) -> Vec<HistoryItem> {
     // Tool calls waiting for their result: id to (index in items, call).
     let mut open: HashMap<String, (usize, Call)> = HashMap::new();
     let (mut assistants, mut customs) = (0, 0);
+    let mut mirrored: Vec<(String, String)> = Vec::new();
     for entry in branch(text) {
         let timestamp = entry["timestamp"].as_str().map(str::to_string);
         let push = |items: &mut Vec<HistoryItem>, item: Value| {
@@ -171,12 +176,59 @@ pub fn parse(text: &str) -> Vec<HistoryItem> {
                 item,
             })
         };
-        let custom;
+        if entry["type"] == "custom" {
+            let custom_type = entry["customType"].as_str().unwrap_or_default();
+            if custom_type == "subagent-notify" {
+                let data = entry.get("data").unwrap_or(&Value::Null);
+                let content = history_content(data.get("content").or_else(|| entry.get("content")));
+                if let Some(notice) = crate::subagents::parse_notice(data, &content) {
+                    if let Some(row) = crate::subagents::notice_row(&notice, None) {
+                        push(&mut items, row);
+                        if let (Some(agent), Some(notification)) =
+                            (notice.agent.as_deref(), notice.notification.as_ref())
+                        {
+                            mirrored.push((notification.short_id.clone(), agent.to_string()));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut custom;
         let message = match entry["type"].as_str() {
             Some("message") => &entry["message"],
             Some("custom_message") => {
+                let custom_type = entry["customType"].as_str().unwrap_or_default();
+                if custom_type == "subagent-notify" {
+                    let mut payload = entry.get("details").cloned().unwrap_or_else(|| json!({}));
+                    if payload.get("content").is_none() {
+                        let content = history_content(Some(&entry["content"]));
+                        if !content.is_empty() {
+                            payload["content"] = json!(content);
+                        }
+                    }
+                    if let Some(notice) = crate::subagents::parse_notice(
+                        &payload,
+                        &history_content(Some(&entry["content"])),
+                    ) {
+                        if let Some(row) = crate::subagents::notice_row(&notice, None) {
+                            push(&mut items, row);
+                            if let (Some(agent), Some(notification)) =
+                                (notice.agent.as_deref(), notice.notification.as_ref())
+                            {
+                                mirrored.push((notification.short_id.clone(), agent.to_string()));
+                            }
+                        }
+                        if entry["display"] == false {
+                            continue;
+                        }
+                    }
+                }
                 custom = json!({"role": "custom", "content": entry["content"],
                     "customType": entry["customType"], "display": entry["display"]});
+                if let Some(details) = entry.get("details") {
+                    custom["details"] = details.clone();
+                }
                 &custom
             }
             Some("compaction") => {
@@ -191,7 +243,9 @@ pub fn parse(text: &str) -> Vec<HistoryItem> {
         match message["role"].as_str() {
             Some("user") => {
                 let text = user_text(&message["content"]);
-                if !text.is_empty() {
+                if !text.is_empty()
+                    && !crate::subagents::claim_mirrored_notice(&mut mirrored, &text)
+                {
                     let mut item = json!({"type": "user_message", "text": text});
                     if let Some(id) = entry["id"].as_str() {
                         item["messageId"] = id.into();
@@ -314,6 +368,58 @@ mod tests {
     fn encodes_working_directories_like_pi() {
         assert_eq!(encode("/home/user/my.project"), "--home-user-my.project--");
         assert_eq!(encode("/tmp"), "--tmp--");
+    }
+
+    #[test]
+    fn keeps_custom_message_details_for_replay() {
+        let text = r#"{"type":"session","version":3,"id":"s1","timestamp":"t0","cwd":"/w"}
+{"type":"custom_message","id":"c1","parentId":null,"timestamp":"t1","customType":"notice","content":"hello","display":true,"details":{"k":1}}
+{"type":"custom","id":"c2","parentId":"c1","timestamp":"t2","customType":"state","data":{"content":"hidden","k":2}}"#;
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item["metadata"]["details"], json!({"k": 1}));
+    }
+
+    #[test]
+    fn surfaces_a_subagent_notice_and_drops_its_mirrored_prompt() {
+        let short_id = "0fc0602f";
+        let report = "Background subagent 0fc0602f (scout) finished.\n\nPONG\n\nCall subagent_collect { id: \"0fc0602f\" } for the full result.";
+        let records = [
+            json!({"type":"session","version":3,"id":"s1","timestamp":"t0","cwd":"/w"}),
+            json!({
+                "type":"custom","id":"n1","parentId":null,"timestamp":"t1",
+                "customType":"subagent-notify",
+                "data":{
+                    "agent":"scout","status":"succeeded",
+                    "asyncToken":"/tmp/x.async",
+                    "content":"Background task completed: **scout**",
+                    "notification":{"shortId":short_id,"text":report},
+                },
+            }),
+            json!({"type":"message","id":"u1","parentId":"n1","timestamp":"t2",
+                "message":{"role":"user","content":report}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"t3",
+                "message":{"role":"assistant","content":[{"type":"text","text":"noted"}]}}),
+        ];
+        let text = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let items = parse(&text);
+        assert_eq!(items.len(), 2, "{items:#?}");
+        assert_eq!(items[0].item["type"], "tool_call");
+        assert_eq!(items[0].item["name"], "agent_message");
+        assert_eq!(items[0].item["status"], "completed");
+        assert_eq!(
+            items[0].item["callId"],
+            format!("paseo-subagent-notice:{short_id}")
+        );
+        assert_eq!(items[0].item["agentMessage"]["sender"]["title"], "scout");
+        assert!(!items[0].item.to_string().contains("subagent_collect"));
+        assert!(items.iter().all(|item| item.item["type"] != "user_message"));
+        assert_eq!(items[1].item["type"], "assistant_message");
+        assert_eq!(items[1].item["text"], "noted");
     }
 
     #[test]

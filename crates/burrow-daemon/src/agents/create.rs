@@ -258,6 +258,7 @@ pub(crate) async fn create_then<R>(
         archived_at: None,
         last_reply_preview: None,
         background_work: None,
+        subagents: None,
         waiting_on: None,
         cli: None,
         last_activity_at: Some(now),

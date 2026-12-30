@@ -57,6 +57,7 @@ pub fn agent(id: &str, cwd: &str, workspace_id: Option<&str>, title: &str) -> Ag
         archived_at: None,
         last_reply_preview: None,
         background_work: None,
+        subagents: None,
         waiting_on: None,
         cli: None,
         last_activity_at: Some(now),

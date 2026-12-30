@@ -819,6 +819,7 @@ fn import_agent(
         // Filled from the imported timeline when Burrow next starts.
         last_reply_preview: None,
         background_work: None,
+        subagents: None,
         waiting_on: None,
         cli: None,
         last_activity_at: None,

@@ -31,9 +31,11 @@ pub(super) fn retire(daemon: &Daemon, agent_id: &str, live: &Arc<Live>) {
     let cell = daemon.agents.cell(agent_id);
     cell.set_retiring(live);
     if (daemon.agents.live(agent_id)).is_some_and(|now| Arc::ptr_eq(&now, live)) {
+        daemon.apply(|store| (store.mark_not_live(agent_id), Vec::new()));
         daemon.agents.forget(agent_id);
         daemon.waiting.changed(agent_id);
     }
+    daemon.apply(|store| ((), store.refresh_agent_counts(agent_id)));
     // What it asked goes with it: the next session starts with none.
     super::live::deny_pending(daemon, agent_id, live);
     let _ = live.commands.send(Command::Shutdown);

@@ -17,7 +17,7 @@ use burrow_protocol::directory::{
     WorkspaceDescriptor, WorkspaceKind,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::archive_lists::Heads;
 use crate::clock;
@@ -25,7 +25,9 @@ use crate::git::GitFacts;
 use crate::ids;
 use crate::labels::{LabelChange, Labels};
 use crate::persist::{AgentRecord, Loaded, Persist};
+use crate::subagents::SubagentsStore;
 use crate::timeline::{Row, Timeline};
+use burrow_provider::SubagentEvent;
 
 /// One sequenced collection.
 #[derive(Debug, Clone)]
@@ -365,6 +367,11 @@ pub struct Store {
     pub labels: Labels,
     /// Archived agents: out of the active directory, still readable.
     pub archived: BTreeMap<String, AgentSnapshot>,
+    /// Provider subagents and their loaded child timelines, grouped by parent.
+    pub subagents: SubagentsStore,
+    /// Agents with a provider session loaded now; subagent counters are
+    /// computed only for these.
+    live_agents: std::collections::HashSet<String>,
     /// The archive as clients sync it ([`crate::archive_lists`]).
     pub(crate) heads: Heads,
     /// Provider settings per agent, kept with its record.
@@ -414,6 +421,8 @@ impl Store {
             agents: Collection::default(),
             labels: Labels::default(),
             archived: BTreeMap::new(),
+            subagents: SubagentsStore::default(),
+            live_agents: std::collections::HashSet::new(),
             heads: Heads::default(),
             provider_configs: HashMap::new(),
             timelines: HashMap::new(),
@@ -436,6 +445,7 @@ impl Store {
     pub fn restore(loaded: Loaded) -> Self {
         let mut store = Self::new();
         store.labels = Labels::restore(loaded.labels);
+        store.subagents = SubagentsStore::from_documents(loaded.subagents);
         for project in loaded.projects {
             let id = project.project_id.clone();
             store.projects.upsert(&id, project);
@@ -457,6 +467,7 @@ impl Store {
             if let Some(config) = provider_config {
                 store.provider_configs.insert(snapshot.id.clone(), config);
             }
+            snapshot.subagents = None;
             if snapshot.archived_at.is_some() {
                 store.archived.insert(snapshot.id.clone(), snapshot);
                 continue;
@@ -520,6 +531,7 @@ impl Store {
                 snapshot: AgentSnapshot {
                     background_work: None,
                     waiting_on: None,
+                    subagents: None,
                     ..snapshot.clone()
                 },
                 last_status: None,
@@ -901,8 +913,254 @@ impl Store {
         })
     }
 
-    pub fn upsert_agent(&mut self, agent: AgentSnapshot) -> Vec<StoreEvent> {
+    pub fn mark_live(&mut self, agent_id: &str) {
+        self.live_agents.insert(agent_id.to_string());
+    }
+
+    pub fn mark_not_live(&mut self, agent_id: &str) {
+        self.live_agents.remove(agent_id);
+    }
+
+    pub fn save_subagents(&self, parent_agent_id: &str) {
+        if let Some(persist) = &self.persist
+            && let Some(mut document) = self.subagents.document(parent_agent_id)
+        {
+            // Child timelines are appended to their own files, so a
+            // descriptor change never rewrites every child's history.
+            document.timelines.clear();
+            persist.subagents(&document);
+        }
+    }
+
+    pub fn stamp_legacy_subagents(&mut self, parent_agent_id: &str) -> bool {
+        let now = clock::now_iso();
+        let changed = self.subagents.stamp_legacy_terminal(parent_agent_id, &now);
+        if changed {
+            self.save_subagents(parent_agent_id);
+        }
+        changed
+    }
+
+    pub fn subagent_counts_for(
+        &mut self,
+        parent_agent_id: &str,
+        parent_turn_ended: bool,
+    ) -> burrow_protocol::directory::AgentSubagentCounts {
+        self.stamp_legacy_subagents(parent_agent_id);
+        let cutoff = if parent_turn_ended {
+            clock::now_ms() - crate::subagents::PROVIDER_SUBAGENT_TERMINAL_RETENTION_MS
+        } else {
+            i64::MIN
+        };
+        let (mut running, mut failed, mut total) = self.subagents.counts(parent_agent_id, cutoff);
+        for (child, _) in self.agents.iter() {
+            if child.id == parent_agent_id {
+                continue;
+            }
+            if child
+                .labels
+                .get(crate::agents::PARENT_AGENT_LABEL)
+                .map(String::as_str)
+                != Some(parent_agent_id)
+                || child.archived_at.is_some()
+            {
+                continue;
+            }
+            total += 1;
+            match child.status {
+                AgentStatus::Running => running += 1,
+                AgentStatus::Error => failed += 1,
+                _ => {}
+            }
+        }
+        burrow_protocol::directory::AgentSubagentCounts {
+            running,
+            failed,
+            total,
+        }
+    }
+
+    fn snapshot_counts_for(
+        &mut self,
+        agent: &AgentSnapshot,
+    ) -> Option<burrow_protocol::directory::AgentSubagentCounts> {
+        if !self.live_agents.contains(&agent.id)
+            || agent.archived_at.is_some()
+            || agent.status == AgentStatus::Closed
+        {
+            return None;
+        }
+        let ended = parent_turn_ended(agent);
+        Some(self.subagent_counts_for(&agent.id, ended))
+    }
+
+    /// A snapshot with its subagent counters recomputed at read time, so
+    /// retention expiry is reflected without waiting for another mutation.
+    pub fn agent_with_fresh_counts(&mut self, agent: &AgentSnapshot) -> AgentSnapshot {
+        let mut snapshot = agent.clone();
+        snapshot.subagents = self.snapshot_counts_for(agent);
+        snapshot
+    }
+
+    pub fn ensure_subagent_timeline(&mut self, parent_agent_id: &str, id: &str) -> String {
+        let created = self.subagents.timeline(parent_agent_id, id).is_none();
+        let timeline = self.subagents.ensure_timeline(parent_agent_id, id);
+        let epoch = timeline.epoch.clone();
+        if created && let Some(persist) = &self.persist {
+            persist.subagent_timeline_new(parent_agent_id, id, &epoch);
+        }
+        epoch
+    }
+
+    pub fn clear_subagents(
+        &mut self,
+        parent_agent_id: &str,
+        subagent_ids: Option<&[String]>,
+    ) -> Vec<String> {
+        let cleared = self.subagents.clear_terminal(parent_agent_id, subagent_ids);
+        if !cleared.is_empty() {
+            self.save_subagents(parent_agent_id);
+            if let Some(persist) = &self.persist {
+                for id in &cleared {
+                    persist.delete_subagent_timeline(parent_agent_id, id);
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Recomputes a live agent's `subagents` counters and publishes its
+    /// snapshot only when they changed.
+    pub fn refresh_agent_counts(&mut self, agent_id: &str) -> Vec<StoreEvent> {
+        let Some(parent) = self.agents.get(agent_id).cloned() else {
+            return Vec::new();
+        };
+        let counts = self.snapshot_counts_for(&parent);
+        if parent.subagents == counts {
+            return Vec::new();
+        }
+        let mut parent = parent;
+        parent.subagents = counts;
+        let workspace_id = parent.workspace_id.clone();
+        let project = self.agent_placement(&parent);
+        let background = self.in_background(&parent);
+        self.save_agent(&parent);
+        let seq = self.agents.upsert(agent_id, parent.clone());
+        self.ensure_timeline(agent_id);
+        let mut events = vec![StoreEvent::Agent {
+            seq,
+            change: AgentChange::Upsert {
+                agent: Box::new(parent),
+                project,
+                background,
+            },
+        }];
+        events.extend(workspace_id.and_then(|id| self.workspace_changed(&id)));
+        events
+    }
+
+    pub fn refresh_parent_counts(&mut self, parent_agent_id: &str) -> Vec<StoreEvent> {
+        self.refresh_agent_counts(parent_agent_id)
+    }
+
+    pub fn apply_provider_subagent_event(
+        &mut self,
+        parent_agent_id: &str,
+        event: SubagentEvent,
+    ) -> Vec<StoreEvent> {
+        let now = clock::now_iso();
+        let mut events = Vec::new();
+        match event {
+            SubagentEvent::Upsert(update) => {
+                let had_timeline = self
+                    .subagents
+                    .timeline(parent_agent_id, &update.id)
+                    .is_some();
+                let descriptor = self.subagents.upsert(parent_agent_id, update, &now);
+                if !had_timeline
+                    && let Some(timeline) = self.subagents.timeline(parent_agent_id, &descriptor.id)
+                    && let Some(persist) = &self.persist
+                {
+                    persist.subagent_timeline_new(parent_agent_id, &descriptor.id, &timeline.epoch);
+                }
+                self.save_subagents(parent_agent_id);
+                events.push(StoreEvent::Session {
+                    kind: "agent.provider_subagents.update",
+                    payload: json!({"kind": "upsert", "subagent": descriptor.payload()}),
+                });
+                events.extend(self.refresh_parent_counts(parent_agent_id));
+            }
+            SubagentEvent::Timeline {
+                id,
+                item,
+                timestamp,
+            } => {
+                let Some(provider) = self.subagents.get(parent_agent_id, &id).map(|d| d.provider)
+                else {
+                    return events;
+                };
+                let had_timeline = self.subagents.timeline(parent_agent_id, &id).is_some();
+                let Some((row, epoch)) = self.subagents.apply_timeline(
+                    parent_agent_id,
+                    &provider,
+                    &id,
+                    item,
+                    timestamp,
+                    &now,
+                ) else {
+                    return events;
+                };
+                if let Some(persist) = &self.persist {
+                    if !had_timeline {
+                        persist.subagent_timeline_new(parent_agent_id, &id, &epoch);
+                    }
+                    persist.subagent_timeline_rows(parent_agent_id, &id, vec![row.clone()]);
+                }
+                if crate::subagents::legacy_turn_speed_visible(&row.item) {
+                    events.push(StoreEvent::Session {
+                        kind: "agent.provider_subagents.update",
+                        payload: json!({
+                            "kind": "timeline",
+                            "parentAgentId": parent_agent_id,
+                            "subagentId": id,
+                            "provider": provider,
+                            "item": row.item,
+                            "timestamp": row.timestamp,
+                            "seq": row.seq,
+                            "epoch": epoch,
+                        }),
+                    });
+                }
+            }
+            SubagentEvent::Remove { id } => {
+                if let Some(removed) = self.subagents.remove(parent_agent_id, &id) {
+                    self.save_subagents(parent_agent_id);
+                    if let Some(persist) = &self.persist {
+                        persist.delete_subagent_timeline(parent_agent_id, &removed.id);
+                    }
+                    events.push(StoreEvent::Session {
+                        kind: "agent.provider_subagents.update",
+                        payload: json!({
+                            "kind": "remove",
+                            "parentAgentId": parent_agent_id,
+                            "subagentId": removed.id,
+                        }),
+                    });
+                    events.extend(self.refresh_parent_counts(parent_agent_id));
+                }
+            }
+        }
+        events
+    }
+
+    pub fn upsert_agent(&mut self, mut agent: AgentSnapshot) -> Vec<StoreEvent> {
         let id = agent.id.clone();
+        let old_parent = self
+            .agents
+            .get(&id)
+            .and_then(|a| a.labels.get(crate::agents::PARENT_AGENT_LABEL).cloned());
+        let new_parent = agent.labels.get(crate::agents::PARENT_AGENT_LABEL).cloned();
+        agent.subagents = self.snapshot_counts_for(&agent);
         let workspace_id = agent.workspace_id.clone();
         let project = self.agent_placement(&agent);
         let background = self.in_background(&agent);
@@ -922,6 +1180,11 @@ impl Store {
             },
         }];
         events.extend(workspace_id.and_then(|id| self.workspace_changed(&id)));
+        for parent in [old_parent, new_parent].into_iter().flatten() {
+            if parent != id {
+                events.extend(self.refresh_parent_counts(&parent));
+            }
+        }
         events
     }
 
@@ -949,6 +1212,11 @@ impl Store {
             return Vec::new();
         };
         self.touch_archive_of(&agent);
+        let parent = agent
+            .labels
+            .get(crate::agents::PARENT_AGENT_LABEL)
+            .cloned()
+            .filter(|parent| parent != agent_id);
         let mut events = vec![StoreEvent::Agent {
             seq,
             change: AgentChange::Remove {
@@ -960,6 +1228,9 @@ impl Store {
                 .workspace_id
                 .and_then(|id| self.workspace_changed(&id)),
         );
+        if let Some(parent) = parent {
+            events.extend(self.refresh_parent_counts(&parent));
+        }
         events
     }
 
@@ -976,6 +1247,8 @@ impl Store {
         agent.active_turn = None;
         agent.background_work = None;
         agent.waiting_on = None;
+        agent.subagents = None;
+        self.live_agents.remove(agent_id);
         if agent.status == AgentStatus::Running || agent.status == AgentStatus::Initializing {
             agent.status = AgentStatus::Closed;
         }
@@ -1007,8 +1280,11 @@ impl Store {
             self.heads.touch();
             self.timelines.remove(agent_id);
             self.provider_configs.remove(agent_id);
+            self.live_agents.remove(agent_id);
+            self.subagents.delete_parent(agent_id);
             if let Some(persist) = &self.persist {
                 persist.delete_agent(agent_id);
+                persist.delete_subagents(agent_id);
             }
         }
         (found, events)
@@ -1016,8 +1292,9 @@ impl Store {
 
     /// Saves an agent that is already archived (an imported one). It goes
     /// straight to the archive, so no directory event is published.
-    pub fn insert_archived_agent(&mut self, agent: AgentSnapshot) {
+    pub fn insert_archived_agent(&mut self, mut agent: AgentSnapshot) {
         let id = agent.id.clone();
+        agent.subagents = None;
         self.save_agent(&agent);
         self.archived.insert(id.clone(), agent);
         self.heads.touch();
@@ -1165,6 +1442,14 @@ pub fn background_generation(generation: &str, include_background: bool) -> Stri
     } else {
         generation.to_string()
     }
+}
+
+fn parent_turn_ended(parent: &AgentSnapshot) -> bool {
+    parent.active_turn.is_none()
+        && !matches!(
+            parent.status,
+            AgentStatus::Running | AgentStatus::Initializing
+        )
 }
 
 fn basename(path: &str) -> String {

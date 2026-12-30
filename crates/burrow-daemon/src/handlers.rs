@@ -195,6 +195,9 @@ pub fn handle(
             crate::terminals::handle(daemon, subs, shape, late, other, &message)
                 .ok_or(Failure::Schema)
         }
+        other if crate::subagents::KINDS.contains(&other) => {
+            crate::subagents::handle(daemon, other, &message).ok_or(Failure::Schema)
+        }
         other if agent_requests::KINDS.contains(&other) => {
             agent_requests::handle(daemon, other, &message, shape, late).ok_or(Failure::Schema)
         }
@@ -367,78 +370,94 @@ fn fetch_agents(daemon: &Daemon, subs: &mut Subscriptions, request: FetchAgentsR
         .sort
         .clone()
         .unwrap_or_else(|| default_sort("updated_at"));
-    let (mut payload, from_seq, members) = daemon.read(|store| -> Result<_, Failure> {
-        let plan = request
-            .sync
-            .as_ref()
-            .map(|cursor| store.agents.plan(&store.generation_for(background), cursor));
-        let mut matching: Vec<(AgentEntry, u64)> = store
-            .agents
-            .iter()
-            .filter(|(agent, _)| background || !store.in_background(agent))
-            .filter_map(|(agent, seq)| {
-                let project = store.agent_placement(agent);
-                view.matches(agent, &project).then(|| {
-                    let entry = AgentEntry {
-                        agent: agent.clone(),
-                        project,
-                        sync_seq: plan.as_ref().map(|_| seq),
-                    };
-                    (entry, seq)
+    let (outcome, from_seq, members) = daemon.apply(|store| {
+        let outcome = (|| -> Result<_, Failure> {
+            let plan = request
+                .sync
+                .as_ref()
+                .map(|cursor| store.agents.plan(&store.generation_for(background), cursor));
+            let mut matching: Vec<(AgentSnapshot, Option<u64>)> = store
+                .agents
+                .iter()
+                .filter(|(agent, _)| background || !store.in_background(agent))
+                .filter_map(|(agent, seq)| {
+                    let project = store.agent_placement(agent);
+                    view.matches(agent, &project)
+                        .then(|| (agent.clone(), Some(seq)))
                 })
-            })
-            .collect();
-        // `includeArchived` (`paseo ls -a`): archived agents too, which a
-        // sequenced read never asks for.
-        let archived = request.scope != Some(AgentScope::Active)
-            && (view.archived_only
-                || (request.filter.as_ref()).is_some_and(|f| f.include_archived == Some(true)));
-        if archived && plan.is_none() {
-            matching.extend(
-                (store.archived.values())
-                    .filter(|agent| background || !store.in_background(agent))
-                    .filter_map(|agent| {
-                        let project = store.agent_placement(agent);
-                        view.matches(agent, &project).then(|| {
-                            let entry = AgentEntry {
-                                agent: agent.clone(),
-                                project,
-                                sync_seq: None,
-                            };
-                            (entry, 0)
-                        })
-                    }),
-            );
-        }
-        let members = matching.iter().map(|(e, _)| e.agent.id.clone()).collect();
-        matching.sort_by(|(a, _), (b, _)| {
-            compare_by(&sort, &a.agent, &b.agent, agent_order).then(a.agent.id.cmp(&b.agent.id))
-        });
-        let payload = match plan {
-            // A sequenced read ignores `page` and returns the whole directory.
-            Some(plan) => {
-                let entries: Vec<_> = matching
-                    .into_iter()
-                    .filter(|(_, seq)| plan.after.is_none_or(|after| *seq > after))
-                    .map(|(entry, _)| entry)
-                    .collect();
-                json!({"entries": entries, "pageInfo": PageInfo::default(), "sync": plan.meta})
+                .collect();
+            // `includeArchived` (`paseo ls -a`): archived agents too, which a
+            // sequenced read never asks for.
+            let archived = request.scope != Some(AgentScope::Active)
+                && (view.archived_only
+                    || (request.filter.as_ref()).is_some_and(|f| f.include_archived == Some(true)));
+            if archived && plan.is_none() {
+                matching.extend(
+                    (store.archived.values())
+                        .filter(|agent| background || !store.in_background(agent))
+                        .filter_map(|agent| {
+                            let project = store.agent_placement(agent);
+                            view.matches(agent, &project).then(|| (agent.clone(), None))
+                        }),
+                );
             }
-            None => {
-                let total = matching.len();
-                let (start, limit) = page_window(request.page.as_ref(), total)?;
-                let entries: Vec<_> = matching
-                    .into_iter()
-                    .skip(start)
-                    .take(limit)
-                    .map(|(entry, _)| entry)
-                    .collect();
-                let info = page_info(start, entries.len(), total);
-                json!({"entries": entries, "pageInfo": info})
-            }
-        };
-        Ok((payload, store.agents.head_seq(), members))
-    })?;
+            let mut matching: Vec<(AgentEntry, u64)> = matching
+                .into_iter()
+                .map(|(agent, seq)| {
+                    let agent = store.agent_with_fresh_counts(&agent);
+                    let project = store.agent_placement(&agent);
+                    let entry = AgentEntry {
+                        agent,
+                        project,
+                        sync_seq: seq.and_then(|seq| plan.as_ref().map(|_| seq)),
+                    };
+                    (entry, seq.unwrap_or(0))
+                })
+                .collect();
+            let members: std::collections::HashSet<String> =
+                matching.iter().map(|(e, _)| e.agent.id.clone()).collect();
+            matching.sort_by(|(a, _), (b, _)| {
+                compare_by(&sort, &a.agent, &b.agent, agent_order).then(a.agent.id.cmp(&b.agent.id))
+            });
+            let payload = match plan {
+                // A sequenced read ignores `page` and returns the whole directory.
+                Some(plan) => {
+                    let entries: Vec<_> = matching
+                        .into_iter()
+                        .filter(|(_, seq)| plan.after.is_none_or(|after| *seq > after))
+                        .map(|(entry, _)| entry)
+                        .collect();
+                    json!({"entries": entries, "pageInfo": PageInfo::default(), "sync": plan.meta})
+                }
+                None => {
+                    let total = matching.len();
+                    let (start, limit) = page_window(request.page.as_ref(), total)?;
+                    let entries: Vec<_> = matching
+                        .into_iter()
+                        .skip(start)
+                        .take(limit)
+                        .map(|(entry, _)| entry)
+                        .collect();
+                    let info = page_info(start, entries.len(), total);
+                    json!({"entries": entries, "pageInfo": info})
+                }
+            };
+            Ok((payload, store.agents.head_seq(), members))
+        })();
+        let from_seq = outcome
+            .as_ref()
+            .map(|(_, from_seq, _)| *from_seq)
+            .unwrap_or(0);
+        let members = outcome
+            .as_ref()
+            .map(|(_, _, members)| members.clone())
+            .unwrap_or_default();
+        (
+            (outcome.map(|(payload, _, _)| payload), from_seq, members),
+            Vec::new(),
+        )
+    });
+    let mut payload = outcome?;
     payload["requestId"] = request.request_id.into();
     if subscribe {
         let id = subs.open(Subscription::Agents {
@@ -584,25 +603,33 @@ fn agent_history(daemon: &Daemon, request: AgentHistoryRequest) -> Outcome {
     let background = (request.filter.as_ref()).is_some_and(|f| f.include_background == Some(true));
     let search = request.search.as_deref().unwrap_or_default();
     let sort = (request.sort).unwrap_or_else(|| default_sort("updated_at"));
-    let mut payload = daemon.read(|store| -> Result<Value, Failure> {
-        let mut agents: Vec<(&AgentSnapshot, ProjectPlacement)> = (store.all_agents())
-            .filter(|agent| !active_only || agent.archived_at.is_none())
-            .filter(|agent| background || !store.in_background(agent))
-            .map(|agent| (agent, store.agent_placement(agent)))
-            .filter(|(agent, project)| {
-                view.matches(agent, project)
-                    && history_matches(search, agent, project, view.workspace_id.is_some())
-            })
-            .collect();
-        agents
-            .sort_by(|(a, _), (b, _)| compare_by(&sort, *a, *b, agent_order).then(a.id.cmp(&b.id)));
-        let total = agents.len();
-        let (start, limit) = page_window(request.page.as_ref(), total)?;
-        let entries: Vec<Value> = (agents.into_iter().skip(start).take(limit))
-            .map(|(agent, project)| json!({"agent": agent, "project": project}))
-            .collect();
-        let info = page_info(start, entries.len(), total);
-        Ok(json!({"entries": entries, "pageInfo": info}))
+    let mut payload = daemon.apply(|store| {
+        let payload = (|| -> Result<Value, Failure> {
+            let mut agents: Vec<(AgentSnapshot, ProjectPlacement)> = (store.all_agents())
+                .filter(|agent| !active_only || agent.archived_at.is_none())
+                .filter(|agent| background || !store.in_background(agent))
+                .map(|agent| (agent.clone(), store.agent_placement(agent)))
+                .filter(|(agent, project)| {
+                    view.matches(agent, project)
+                        && history_matches(search, agent, project, view.workspace_id.is_some())
+                })
+                .collect();
+            agents.sort_by(|(a, _), (b, _)| {
+                compare_by(&sort, a, b, agent_order).then(a.id.cmp(&b.id))
+            });
+            let total = agents.len();
+            let (start, limit) = page_window(request.page.as_ref(), total)?;
+            let entries: Vec<Value> = (agents.into_iter().skip(start).take(limit))
+                .map(|(agent, _)| {
+                    let agent = store.agent_with_fresh_counts(&agent);
+                    let project = store.agent_placement(&agent);
+                    json!({"agent": agent, "project": project})
+                })
+                .collect();
+            let info = page_info(start, entries.len(), total);
+            Ok(json!({"entries": entries, "pageInfo": info}))
+        })();
+        (payload, Vec::new())
     })?;
     payload["requestId"] = request.request_id.into();
     Ok(vec![session("fetch_agent_history_response", payload)])
@@ -633,17 +660,23 @@ fn history_matches(
 }
 
 fn fetch_agent(daemon: &Daemon, request: FetchAgentRequest) -> Vec<Value> {
-    let payload = daemon.read(|store| match store.find_agent(&request.agent_id) {
-        Some(agent) => json!({
-            "requestId": request.request_id,
-            "agent": agent,
-            "project": store.agent_placement(agent),
-            "error": null,
-        }),
-        // Paseo answers "not found" with nulls and no error.
-        None => json!({
-            "requestId": request.request_id, "agent": null, "project": null, "error": null,
-        }),
+    let payload = daemon.apply(|store| {
+        let payload = match store.find_agent(&request.agent_id).cloned() {
+            Some(agent) => {
+                let agent = store.agent_with_fresh_counts(&agent);
+                json!({
+                    "requestId": request.request_id,
+                    "agent": agent,
+                    "project": store.agent_placement(&agent),
+                    "error": null,
+                })
+            }
+            // Paseo answers "not found" with nulls and no error.
+            None => json!({
+                "requestId": request.request_id, "agent": null, "project": null, "error": null,
+            }),
+        };
+        (payload, Vec::new())
     });
     vec![session("fetch_agent_response", payload)]
 }
@@ -990,6 +1023,7 @@ fn fetch_timeline(
         if !shape.provider_switches {
             (page.entries).retain(|entry| entry.item["type"] != "provider_switch");
         }
+        (page.entries).retain(|entry| crate::subagents::legacy_turn_speed_visible(&entry.item));
         Some(FetchTimelineResponse {
             request_id: request.request_id.clone(),
             agent_id: request.agent_id.clone(),

@@ -44,6 +44,7 @@ pub mod server;
 pub mod setup;
 pub mod status;
 pub mod store;
+pub mod subagents;
 pub mod subscriptions;
 pub mod suggest;
 pub mod suggestions;

@@ -8,6 +8,9 @@
 //! <home>/agents/<agentId>.json     one agent record each (active and archived)
 //! <home>/timelines/<agentId>.jsonl a header line with the epoch, then one row per line
 //! <home>/queues/<agentId>.json     the messages waiting in an agent's inbox, in order
+//! <home>/subagents/<parentId>.json provider subagents, one document per parent
+//! <home>/subagents/timelines/<parentId>/<childId>.jsonl
+//!                                  one child's timeline, append-only
 //! ```
 //!
 //! An agent's queue file exists while something waits for it (Paseo
@@ -29,7 +32,7 @@
 //! cut off when it is loaded, and kept beside it; a timeline that cannot be
 //! read at all is kept aside, never written over.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -201,6 +204,19 @@ enum Op {
         agent_id: String,
         messages: Vec<QueuedMessage>,
     },
+    Subagents(crate::subagents::ParentDocument),
+    SubagentTimelineNew {
+        key: String,
+        epoch: String,
+    },
+    SubagentTimelineRows {
+        key: String,
+        rows: Vec<Row>,
+    },
+    DeleteSubagentTimeline {
+        key: String,
+    },
+    DeleteSubagents(String),
     /// Answers whether the agent's queue, as last sent, is on disk.
     QueueSaved(String, mpsc::Sender<Result<(), String>>),
     /// Finishes everything sent before it, tries failed saves again, and
@@ -281,13 +297,18 @@ pub struct Loaded {
     pub agents: Vec<AgentRecord>,
     /// Each agent's saved queue, by agent id.
     pub queues: Vec<(String, Vec<QueuedMessage>)>,
+    /// Provider-subagent documents, one per parent.
+    pub subagents: Vec<crate::subagents::ParentDocument>,
 }
 
 impl Persist {
     pub fn open(home: &Path) -> io::Result<(Persist, Writer, Loaded)> {
-        for folder in ["agents", "timelines", "queues"] {
+        for folder in ["agents", "timelines", "queues", "subagents"] {
             burrow_provider::owner_only::folder(&home.join(folder))?;
         }
+        let documents = read_subagent_documents(home)?;
+        reconcile_subagent_timelines(home, &documents)?;
+        recover_timelines(home)?;
         let loaded = load(home)?;
         let (tx, rx) = mpsc::channel();
         let persist = Persist {
@@ -364,6 +385,34 @@ impl Persist {
         });
     }
 
+    pub fn subagents(&self, document: &crate::subagents::ParentDocument) {
+        self.send(Op::Subagents(document.clone()));
+    }
+
+    pub fn subagent_timeline_new(&self, parent_agent_id: &str, subagent_id: &str, epoch: &str) {
+        self.send(Op::SubagentTimelineNew {
+            key: subagent_key(parent_agent_id, subagent_id),
+            epoch: epoch.into(),
+        });
+    }
+
+    pub fn subagent_timeline_rows(&self, parent_agent_id: &str, subagent_id: &str, rows: Vec<Row>) {
+        self.send(Op::SubagentTimelineRows {
+            key: subagent_key(parent_agent_id, subagent_id),
+            rows,
+        });
+    }
+
+    pub fn delete_subagent_timeline(&self, parent_agent_id: &str, subagent_id: &str) {
+        self.send(Op::DeleteSubagentTimeline {
+            key: subagent_key(parent_agent_id, subagent_id),
+        });
+    }
+
+    pub fn delete_subagents(&self, parent_agent_id: &str) {
+        self.send(Op::DeleteSubagents(parent_agent_id.into()));
+    }
+
     /// Waits until the agent's queue, as last sent, is on disk: a failed
     /// save of it is tried once more. Blocks; the error says it is not.
     pub fn queue_saved(&self, agent_id: &str) -> io::Result<()> {
@@ -381,35 +430,7 @@ impl Persist {
     pub fn load_timeline(&self, agent_id: &str) -> io::Result<Option<(String, Vec<Row>)>> {
         // Only for the order: what failed to save was logged when it did.
         let _ = self.flush();
-        let path = timeline_path(&self.home, agent_id);
-        let Some(read) = read_timeline(&path)? else {
-            return Ok(None);
-        };
-        let mut epoch = read.epoch;
-        if !read.rest.is_empty() {
-            // Rows appended behind it would be dropped at every later load.
-            // The epoch is new because the next rows take the numbers of
-            // those cut off: a reader that had got past them (Reef, an app's
-            // saved history) would skip the new ones.
-            let aside = aside_path(&path, "damaged");
-            let fresh = crate::ids::generation();
-            let cut =
-                fs::write(&aside, &read.rest).and_then(|()| start_epoch(&path, &fresh, &read.kept));
-            match cut {
-                Ok(()) => {
-                    warn!(
-                        path = %path.display(), aside = %aside.display(),
-                        "cut off the damaged rest of a timeline and kept it aside"
-                    );
-                    epoch = fresh;
-                }
-                Err(err) => warn!(
-                    path = %path.display(), %err,
-                    "the damaged rest of a timeline could not be cut off"
-                ),
-            }
-        }
-        Ok(Some((epoch, read.rows)))
+        read_timeline_at(&timeline_path(&self.home, agent_id))
     }
 }
 
@@ -454,6 +475,239 @@ fn agent_path(home: &Path, agent_id: &str) -> PathBuf {
 fn queue_path(home: &Path, agent_id: &str) -> PathBuf {
     home.join("queues")
         .join(format!("{}.json", file_safe(agent_id)))
+}
+
+fn subagents_path(home: &Path, parent_agent_id: &str) -> PathBuf {
+    home.join("subagents")
+        .join(format!("{}.json", file_safe(parent_agent_id)))
+}
+
+fn subagent_timeline_dir(home: &Path, parent_agent_id: &str) -> PathBuf {
+    home.join("subagents")
+        .join("timelines")
+        .join(file_safe(parent_agent_id))
+}
+
+fn subagent_timeline_path(home: &Path, parent_agent_id: &str, subagent_id: &str) -> PathBuf {
+    subagent_timeline_dir(home, parent_agent_id).join(format!("{}.jsonl", file_safe(subagent_id)))
+}
+
+fn subagent_key(parent_agent_id: &str, subagent_id: &str) -> String {
+    format!(
+        "subagent/{}/{}",
+        file_safe(parent_agent_id),
+        file_safe(subagent_id)
+    )
+}
+
+/// The timeline file a row-store key names: agent ids are plain keys, child
+/// timelines live under `subagent/<parent>/<child>`.
+fn append_path(home: &Path, key: &str) -> PathBuf {
+    if let Some(rest) = key.strip_prefix("subagent/")
+        && let Some((parent, child)) = rest.split_once('/')
+    {
+        return subagent_timeline_path(home, parent, child);
+    }
+    timeline_path(home, key)
+}
+
+fn read_timeline_at(path: &Path) -> io::Result<Option<(String, Vec<Row>)>> {
+    let Some(read) = read_timeline(path)? else {
+        return Ok(None);
+    };
+    if !read.rest.is_empty() {
+        warn!(
+            path = %path.display(),
+            "timeline has a damaged tail; it is recovered when the home is opened for writing"
+        );
+    }
+    Ok(Some((read.epoch, read.rows)))
+}
+
+fn recover_timeline_at(path: &Path) -> io::Result<()> {
+    let Some(read) = read_timeline(path)? else {
+        return Ok(());
+    };
+    if read.rest.is_empty() {
+        return Ok(());
+    }
+    // Rows appended behind it would be dropped at every later load.
+    // The epoch is new because the next rows take the numbers of
+    // those cut off: a reader that had got past them (Reef, an app's
+    // saved history) would skip the new ones.
+    let aside = aside_path(path, "damaged");
+    let fresh = crate::ids::generation();
+    let cut = fs::write(&aside, &read.rest).and_then(|()| start_epoch(path, &fresh, &read.kept));
+    match cut {
+        Ok(()) => warn!(
+            path = %path.display(), aside = %aside.display(),
+            "cut off the damaged rest of a timeline and kept it aside"
+        ),
+        Err(err) => warn!(
+            path = %path.display(), %err,
+            "the damaged rest of a timeline could not be cut off"
+        ),
+    }
+    Ok(())
+}
+
+fn recover_timelines(home: &Path) -> io::Result<()> {
+    recover_timeline_dir(&home.join("timelines"))?;
+    let root = home.join("subagents").join("timelines");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            recover_timeline_dir(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_timeline_dir(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Err(err) = recover_timeline_at(&path) {
+            warn!(
+                path = %path.display(), %err,
+                "an unreadable timeline is kept aside"
+            );
+            if let Err(err) = keep_aside(&path) {
+                warn!(
+                    path = %path.display(), %err,
+                    "an unreadable timeline could not be kept aside"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => match fs::remove_dir_all(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            outcome => outcome,
+        },
+        Ok(_) => remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_subagent_documents(home: &Path) -> io::Result<Vec<crate::subagents::ParentDocument>> {
+    let entries = match fs::read_dir(home.join("subagents")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut documents = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        match read_json::<crate::subagents::ParentDocument>(&path) {
+            Ok(Some(document)) => documents.push(document),
+            Ok(None) => {}
+            Err(err) => warn!(
+                path = %path.display(),
+                %err,
+                "ignoring an unreadable provider-subagent document"
+            ),
+        }
+    }
+    documents.sort_by(|a, b| a.parent_agent_id.cmp(&b.parent_agent_id));
+    Ok(documents)
+}
+
+fn reconcile_subagent_timelines(
+    home: &Path,
+    documents: &[crate::subagents::ParentDocument],
+) -> io::Result<()> {
+    let root = home.join("subagents").join("timelines");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut active: HashMap<String, HashSet<String>> = HashMap::new();
+    for document in documents.iter().filter(|document| document.format == 1) {
+        let files = active
+            .entry(file_safe(&document.parent_agent_id))
+            .or_default();
+        for descriptor in &document.subagents {
+            files.insert(format!("{}.jsonl", file_safe(&descriptor.id)));
+        }
+    }
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(files) = active.get(&name) else {
+            if !path.is_dir() || !subagents_path(home, &name).exists() {
+                remove_path(&path)?;
+            }
+            continue;
+        };
+        if !path.is_dir() {
+            remove_path(&path)?;
+            continue;
+        }
+        let children: Vec<PathBuf> = (fs::read_dir(&path)?)
+            .map(|child| child.map(|child| child.path()))
+            .collect::<io::Result<_>>()?;
+        for child in children {
+            let keep = child.is_file()
+                && child
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| files.contains(name));
+            if !keep {
+                remove_path(&child)?;
+            }
+        }
+        if fs::read_dir(&path)?.next().is_none() {
+            let _ = fs::remove_dir(&path);
+        }
+    }
+    Ok(())
+}
+
+fn load_subagents(home: &Path) -> io::Result<Vec<crate::subagents::ParentDocument>> {
+    let mut documents = read_subagent_documents(home)?;
+    for document in &mut documents {
+        document.timelines.clear();
+        for descriptor in &document.subagents {
+            let timeline = subagent_timeline_path(home, &document.parent_agent_id, &descriptor.id);
+            match read_timeline_at(&timeline) {
+                Ok(Some((epoch, rows))) => {
+                    document.timelines.insert(
+                        descriptor.id.clone(),
+                        crate::subagents::PersistedTimeline { epoch, rows },
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => warn!(
+                    path = %timeline.display(), %err,
+                    "ignoring an unreadable provider-subagent timeline"
+                ),
+            }
+        }
+    }
+    Ok(documents)
 }
 
 /// For tests: the ids of the agent's queue as its file has it now.
@@ -587,7 +841,7 @@ fn settle(
     let agents: Vec<String> = unappended.keys().cloned().collect();
     for agent_id in agents {
         if let Err(err) = append(home, open, unappended, &agent_id, Vec::new()) {
-            let path = timeline_path(home, &agent_id);
+            let path = append_path(home, &agent_id);
             problems.push(format!("{}: {err}", path.display()));
         }
     }
@@ -651,6 +905,7 @@ fn load(home: &Path) -> io::Result<Loaded> {
     let workspaces = read_json(&home.join("workspaces.json"))?.unwrap_or_default();
     let labels = read_labels(&home.join(LABELS_FILE))?;
     let queues = load_queues(home)?;
+    let subagents = load_subagents(home)?;
     let mut agents = Vec::new();
     let entries = match fs::read_dir(home.join("agents")) {
         Ok(entries) => entries,
@@ -661,6 +916,7 @@ fn load(home: &Path) -> io::Result<Loaded> {
                 labels,
                 agents,
                 queues,
+                subagents,
             });
         }
         Err(err) => return Err(err),
@@ -686,6 +942,7 @@ fn load(home: &Path) -> io::Result<Loaded> {
         labels,
         agents,
         queues,
+        subagents,
     })
 }
 
@@ -915,6 +1172,58 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                     (write_json(&mut unsaved, path, &file), true)
                 }
             }
+            Op::Subagents(document) => (
+                write_json(
+                    &mut unsaved,
+                    subagents_path(&home, &document.parent_agent_id),
+                    &document,
+                ),
+                true,
+            ),
+            Op::SubagentTimelineNew { key, epoch } => {
+                open.remove(&key);
+                unappended.remove(&key);
+                let path = append_path(&home, &key);
+                let header = TimelineHeader {
+                    format: TIMELINE_FORMAT,
+                    epoch,
+                };
+                let written = path
+                    .parent()
+                    .map_or(Ok(()), burrow_provider::owner_only::folder)
+                    .and_then(|()| keep_aside(&path))
+                    .and_then(|()| serde_json::to_vec(&header).map_err(io::Error::other))
+                    .and_then(|mut line| {
+                        line.push(b'\n');
+                        write_atomic(&path, &line, SAVE_PATIENCE)
+                    });
+                (written, false)
+            }
+            Op::SubagentTimelineRows { key, rows } => (
+                append_rows_key(&home, &mut open, &mut unappended, &key, &rows),
+                true,
+            ),
+            Op::DeleteSubagentTimeline { key } => {
+                open.remove(&key);
+                unappended.remove(&key);
+                let path = append_path(&home, &key);
+                (remove_subagent_timeline_at(&path), false)
+            }
+            Op::DeleteSubagents(parent_agent_id) => {
+                let path = subagents_path(&home, &parent_agent_id);
+                unsaved.remove(&path);
+                unremoved.remove(&path);
+                let prefix = format!("subagent/{}/", file_safe(&parent_agent_id));
+                open.retain(|key, _| !key.starts_with(&prefix));
+                unappended.retain(|key, _| !key.starts_with(&prefix));
+                let timelines = subagent_timeline_dir(&home, &parent_agent_id);
+                let removed =
+                    remove_file(&path).and_then(|()| match fs::remove_dir_all(&timelines) {
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+                        _ => Ok(()),
+                    });
+                (removed, false)
+            }
             Op::QueueSaved(agent_id, done) => {
                 let path = queue_path(&home, &agent_id);
                 let outcome = match unsaved.get(&path) {
@@ -971,6 +1280,45 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
     }
 }
 
+fn remove_subagent_timeline_at(path: &Path) -> io::Result<()> {
+    let Some(dir) = path.parent() else {
+        return remove_file(path);
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return remove_file(path);
+    };
+    remove_file(path)?;
+    let prefix = format!("{name}.");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let tmp_name = path
+        .with_extension("tmp")
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut siblings = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let sibling = entry.file_name().to_string_lossy().into_owned();
+        if sibling.starts_with(&prefix) || sibling == tmp_name {
+            siblings.push(entry.path());
+        }
+    }
+    for sibling in siblings {
+        remove_path(&sibling)?;
+    }
+    match fs::remove_dir(dir) {
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+        outcome => outcome?,
+    }
+    Ok(())
+}
+
 /// Moves a timeline file with anything in it out of the way of a new one.
 fn keep_aside(path: &Path) -> io::Result<()> {
     match fs::metadata(path) {
@@ -993,12 +1341,22 @@ fn append_rows(
     agent_id: &str,
     rows: &[Row],
 ) -> io::Result<()> {
+    append_rows_key(home, open, unappended, agent_id, rows)
+}
+
+fn append_rows_key(
+    home: &Path,
+    open: &mut HashMap<String, File>,
+    unappended: &mut Unappended,
+    key: &str,
+    rows: &[Row],
+) -> io::Result<()> {
     let mut buffer = Vec::new();
     for row in rows {
         serde_json::to_writer(&mut buffer, row).map_err(io::Error::other)?;
         buffer.push(b'\n');
     }
-    append(home, open, unappended, agent_id, buffer)
+    append(home, open, unappended, key, buffer)
 }
 
 /// Appends `bytes` to an agent's timeline, after any rows an earlier append
@@ -1010,7 +1368,7 @@ fn append(
     agent_id: &str,
     bytes: Vec<u8>,
 ) -> io::Result<()> {
-    let path = timeline_path(home, agent_id);
+    let path = append_path(home, agent_id);
     let (mut good, bytes) = match unappended.remove(agent_id) {
         Some((good, mut held)) => {
             held.extend(bytes);
@@ -1028,6 +1386,11 @@ fn append(
         if !open.contains_key(agent_id) {
             if open.len() >= OPEN_TIMELINES {
                 open.clear();
+            }
+            if agent_id.starts_with("subagent/")
+                && let Some(parent) = path.parent()
+            {
+                burrow_provider::owner_only::folder(parent)?;
             }
             let file = OpenOptions::new().append(true).open(&path)?;
             open.insert(agent_id.to_string(), file);
@@ -1545,6 +1908,146 @@ mod tests {
         release.join().unwrap();
         assert_eq!(saved_labels(&home), [label("second")]);
         writer.close().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    fn subagent_doc(home: &Path, parent: &str, ids: &[&str]) {
+        fs::create_dir_all(home.join("subagents")).unwrap();
+        let document = json!({
+            "format": 1,
+            "parentAgentId": parent,
+            "subagents": ids.iter().map(|id| json!({
+                "id": id,
+                "parentAgentId": parent,
+                "provider": "pi",
+                "status": "completed",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "updatedAt": "2026-01-01T00:00:00.000Z",
+            })).collect::<Vec<_>>(),
+            "timelines": {},
+        });
+        fs::write(
+            subagents_path(home, parent),
+            serde_json::to_vec_pretty(&document).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn subagent_timeline_bytes(rows: &[Row]) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&json!({"format": 1, "epoch": "e1"})).unwrap();
+        bytes.push(b'\n');
+        for row in rows {
+            bytes.extend(serde_json::to_vec(row).unwrap());
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    fn write_subagent_timeline(home: &Path, parent: &str, child: &str, bytes: &[u8]) -> PathBuf {
+        let path = subagent_timeline_path(home, parent, child);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn reading_a_damaged_subagent_timeline_changes_nothing() {
+        let home = scratch();
+        subagent_doc(&home, "parent-a", &["child-1"]);
+        let mut bytes = subagent_timeline_bytes(&[row(1)]);
+        let torn = b"{\"seq\":2,\"prov";
+        bytes.extend_from_slice(torn);
+        let path = write_subagent_timeline(&home, "parent-a", "child-1", &bytes);
+
+        let loaded = read(&home).unwrap();
+        assert_eq!(loaded.subagents.len(), 1);
+        let timeline = loaded.subagents[0].timelines.get("child-1").unwrap();
+        assert_eq!(timeline.epoch, "e1");
+        assert_eq!(seqs(&timeline.rows), [1]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        let (_persist, writer, _) = Persist::open(&home).unwrap();
+        writer.close().unwrap();
+        let read = read_timeline(&path).unwrap().unwrap();
+        assert_eq!(seqs(&read.rows), [1]);
+        assert!(read.rest.is_empty());
+        assert_ne!(read.epoch, "e1");
+        let asides: Vec<PathBuf> = (fs::read_dir(path.parent().unwrap()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("child-1.jsonl.damaged-"))
+            })
+            .collect();
+        assert_eq!(asides.len(), 1, "{asides:?}");
+        assert_eq!(fs::read(&asides[0]).unwrap(), torn);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn opening_a_home_sweeps_orphan_subagent_timelines() {
+        let home = scratch();
+        subagent_doc(&home, "parent-a", &["child-1"]);
+        let active = write_subagent_timeline(
+            &home,
+            "parent-a",
+            "child-1",
+            &subagent_timeline_bytes(&[row(1)]),
+        );
+        let orphan = write_subagent_timeline(
+            &home,
+            "parent-a",
+            "child-2",
+            &subagent_timeline_bytes(&[row(1)]),
+        );
+        let aside = active.with_extension("jsonl.unreadable-123");
+        fs::write(&aside, b"old").unwrap();
+        let orphan_parent = home.join("subagents/timelines/parent-orphan/child.jsonl");
+        fs::create_dir_all(orphan_parent.parent().unwrap()).unwrap();
+        fs::write(&orphan_parent, subagent_timeline_bytes(&[row(1)])).unwrap();
+
+        let (_persist, writer, _) = Persist::open(&home).unwrap();
+        writer.close().unwrap();
+        assert!(active.exists());
+        assert!(!orphan.exists());
+        assert!(!aside.exists());
+        assert!(!orphan_parent.parent().unwrap().exists());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_subagent_timeline_removes_its_asides_and_empty_dir() {
+        let home = scratch();
+        subagent_doc(&home, "parent-a", &["child-1", "child-2"]);
+        let keep = write_subagent_timeline(
+            &home,
+            "parent-a",
+            "child-1",
+            &subagent_timeline_bytes(&[row(1)]),
+        );
+        let gone = write_subagent_timeline(
+            &home,
+            "parent-a",
+            "child-2",
+            &subagent_timeline_bytes(&[row(1)]),
+        );
+        let (persist, writer, _) = Persist::open(&home).unwrap();
+        let aside = gone.with_extension("jsonl.unreadable-123");
+        fs::write(&aside, b"old").unwrap();
+        persist.delete_subagent_timeline("parent-a", "child-2");
+        persist.flush().unwrap();
+        writer.close().unwrap();
+        assert!(keep.exists());
+        assert!(!gone.exists());
+        assert!(!aside.exists());
+
+        let (persist, writer, _) = Persist::open(&home).unwrap();
+        persist.delete_subagent_timeline("parent-a", "child-1");
+        writer.close().unwrap();
+        assert!(!keep.exists());
+        assert!(!keep.parent().unwrap().exists());
         fs::remove_dir_all(&home).unwrap();
     }
 }

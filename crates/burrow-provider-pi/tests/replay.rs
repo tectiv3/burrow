@@ -658,6 +658,10 @@ async fn a_prompt_while_pi_runs_its_own_run_is_queued_into_it() {
 /// `out` frame is what pi really sent. The adapter numbers its requests the
 /// same way, so pi's answers find their commands.
 async fn play_recorded(trace: &str) -> Vec<ProviderEvent> {
+    play_recorded_for(trace, Duration::from_millis(50)).await
+}
+
+async fn play_recorded_for(trace: &str, settle: Duration) -> Vec<ProviderEvent> {
     let (launches_tx, mut launches) = mpsc::unbounded_channel();
     let launcher = FakeLauncher {
         launches: launches_tx,
@@ -708,10 +712,81 @@ async fn play_recorded(trace: &str) -> Vec<ProviderEvent> {
             "wrote {written}\nexpected {frame}"
         );
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(settle).await;
     commands.send(Command::Shutdown).unwrap();
     timeout(WAIT, task).await.unwrap().unwrap();
     let mut events = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+async fn play_recorded_until(
+    trace: &str,
+    done: impl Fn(&[ProviderEvent]) -> bool,
+) -> Vec<ProviderEvent> {
+    let (launches_tx, mut launches) = mpsc::unbounded_channel();
+    let launcher = FakeLauncher {
+        launches: launches_tx,
+        resumes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let session = Session::new(launcher, Settings::default(), None, events_tx);
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(session.run(command_rx));
+    let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
+    let mut turns = 0;
+    for line in trace.lines().filter(|l| !l.starts_with("//")) {
+        let record: Value = serde_json::from_str(line).unwrap();
+        let frame = &record["frame"];
+        if record["dir"] == "out" {
+            launch.pi.send(Output::Message(frame.clone())).unwrap();
+            continue;
+        }
+        match frame["type"].as_str() {
+            Some("prompt") => {
+                turns += 1;
+                commands
+                    .send(Command::Prompt {
+                        turn_id: format!("foreground-turn-{turns}"),
+                        message_id: format!("m{turns}"),
+                        text: frame["message"].as_str().unwrap().into(),
+                        images: Vec::new(),
+                    })
+                    .unwrap();
+            }
+            Some("clear_queue") => commands
+                .send(Command::Interrupt { expected: None })
+                .unwrap(),
+            _ => {}
+        }
+        let written = timeout(WAIT, launch.written.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the adapter did not write {frame}"))
+            .unwrap();
+        assert_eq!(written["type"], frame["type"]);
+        assert_eq!(written["id"], frame["id"]);
+    }
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        while let Ok(event) = events_rx.try_recv() {
+            events.push(event);
+        }
+        if done(&events) {
+            break;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!left.is_zero(), "condition not reached; saw {events:#?}");
+        match timeout(left, events_rx.recv()).await {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => panic!("events closed before condition; saw {events:#?}"),
+            Err(_) => panic!("timed out waiting for events; saw {events:#?}"),
+        }
+    }
+    commands.send(Command::Shutdown).unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap();
     while let Ok(event) = events_rx.try_recv() {
         events.push(event);
     }
@@ -916,4 +991,189 @@ async fn an_extensions_message_before_the_run_does_not_end_the_turn() {
     );
     let played = play(&no_answer, None, Settings::default()).await;
     assert_eq!(ends(&played.events), ["failed"], "not left running");
+}
+
+/// The pre-flight recorded trace: vanilla pi's tool_execution_end details
+/// spawn a detached child (`asyncId`/`asyncDir`/`asyncSessionFile` with no
+/// result rows), the child transcript is followed for timeline rows and a
+/// generated subtitle, and settlement arrives as a `subagent-notify`
+/// custom entry through `entry_appended`.
+#[tokio::test]
+async fn a_recorded_live_subagent_trace_tracks_and_settles_the_child() {
+    let root = std::env::temp_dir().join(format!(
+        "burrow-pi-subagent-replay-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let async_dir = root.join("subagents/01a2c484-d8e3-7797-a790-80860fc0602f.async");
+    std::fs::create_dir_all(&async_dir).unwrap();
+    std::fs::write(
+        async_dir.join("transcript.jsonl"),
+        include_str!("fixtures/real_subagent_child.jsonl"),
+    )
+    .unwrap();
+    let trace = include_str!("fixtures/real_subagent_session.jsonl")
+        .replace("/home/user/.pi/agent", root.to_str().unwrap());
+    let events = play_recorded_until(&trace, |events| {
+        let subagent_events = events.iter().filter_map(|event| match event {
+            ProviderEvent::Subagent { event } => Some(event),
+            _ => None,
+        });
+        let mut settled = false;
+        let mut timeline = false;
+        let mut subtitle = false;
+        for event in subagent_events {
+            match event {
+                burrow_provider::SubagentEvent::Upsert(upsert)
+                    if upsert.id == "call_e3ba2cd71fd246bba4918372" =>
+                {
+                    if upsert.status == Some(burrow_provider::SubagentStatus::Completed) {
+                        settled = true;
+                    }
+                    if upsert
+                        .subtitle
+                        .as_ref()
+                        .and_then(|s| s.as_deref())
+                        .is_some_and(|s| s.starts_with("scout · deepseek-v4.1-flash · 1t"))
+                    {
+                        subtitle = true;
+                    }
+                }
+                burrow_provider::SubagentEvent::Timeline { id, item, .. }
+                    if id == "call_e3ba2cd71fd246bba4918372"
+                        && item["type"] == "assistant_message"
+                        && item["text"] == "PONG" =>
+                {
+                    timeline = true;
+                }
+                _ => {}
+            }
+        }
+        let notice_row = events.iter().any(|event| {
+            matches!(
+                event,
+                ProviderEvent::Item { item, .. }
+                    if item["type"] == "tool_call" && item["name"] == "agent_message"
+            )
+        });
+        settled && timeline && subtitle && notice_row
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let subagent_events: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Subagent { event } => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    let spawned = subagent_events
+        .iter()
+        .find_map(|event| match event {
+            burrow_provider::SubagentEvent::Upsert(upsert)
+                if upsert.id == "call_e3ba2cd71fd246bba4918372"
+                    && upsert.status == Some(burrow_provider::SubagentStatus::Running) =>
+            {
+                Some(upsert)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no running spawn upsert in {subagent_events:#?}"));
+    assert_eq!(spawned.title, Some(Some("scout".into())));
+    assert_eq!(
+        spawned.description,
+        Some(Some(
+            "Reply with only the word PONG and nothing else.".into()
+        ))
+    );
+    assert_eq!(
+        spawned.control_id,
+        Some(Some("01a2c484-d8e3-7797-a790-80860fc0602f".into()))
+    );
+
+    assert!(subagent_events.iter().any(|event| matches!(
+        event,
+        burrow_provider::SubagentEvent::Timeline { id, item, .. }
+            if id == "call_e3ba2cd71fd246bba4918372"
+                && item["type"] == "assistant_message"
+                && item["text"] == "PONG"
+    )));
+    assert!(subagent_events.iter().any(|event| matches!(
+        event,
+        burrow_provider::SubagentEvent::Upsert(upsert)
+            if upsert.id == "call_e3ba2cd71fd246bba4918372"
+                && upsert.subtitle.as_ref().and_then(|s| s.as_deref())
+                    .is_some_and(|s| s.starts_with("scout · deepseek-v4.1-flash · 1t"))
+    )));
+    let settled = subagent_events
+        .iter()
+        .find_map(|event| match event {
+            burrow_provider::SubagentEvent::Upsert(upsert)
+                if upsert.id == "call_e3ba2cd71fd246bba4918372"
+                    && upsert.status == Some(burrow_provider::SubagentStatus::Completed) =>
+            {
+                Some(upsert)
+            }
+            _ => None,
+        })
+        .expect("settled notice upsert");
+    assert_eq!(
+        settled.timestamp.as_deref(),
+        Some("2026-12-30T01:16:13.205Z")
+    );
+}
+
+/// Vanilla pi emits the settlement as a custom entry through `entry_appended`,
+/// while older pi emits the same notice as a custom message through
+/// `message_end`; both deliveries settle one run and produce one row.
+#[tokio::test]
+async fn entry_appended_and_message_end_notice_are_deduped() {
+    let notice_body = "Background task completed: **scout**\n\nRetention-managed async directory: /tmp/dedupe.async";
+    let notice_text = "Background subagent 0fc0602f (scout) finished.\n\nDONE\n\nCall subagent_collect { id: \"0fc0602f\" } for the full result.";
+    let frames = vec![
+        json!({"dir":"in","frame":{"type":"get_state"}}),
+        json!({"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"sessionId":"sess-1"}}}),
+        json!({"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Spawn"}}}),
+        json!({"dir":"in","frame":{"type":"prompt","message":"Spawn"}}),
+        json!({"dir":"out","frame":{"id":"$REQ","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}),
+        json!({"dir":"out","frame":{"type":"agent_start"}}),
+        json!({"dir":"out","frame":{"type":"turn_start"}}),
+        json!({"dir":"out","frame":{"type":"tool_execution_start","toolCallId":"call-dedupe","toolName":"subagent","args":{"agent":"scout","task":"Wait"}}}),
+        json!({"dir":"out","frame":{"type":"tool_execution_end","toolCallId":"call-dedupe","toolName":"subagent","isError":false,"result":{"details":{"mode":"single","asyncId":"run-dedupe","asyncDir":"/tmp/dedupe.async","asyncSessionFile":"/tmp/dedupe-missing.jsonl","results":[]}}}}),
+        json!({"dir":"out","frame":{"type":"entry_appended","entry":{"type":"custom","id":"n1","parentId":null,"timestamp":"2026-12-30T01:16:13.205Z","customType":"subagent-notify","data":{"agent":"scout","status":"succeeded","asyncToken":"/tmp/dedupe.async","content":notice_body,"notification":{"shortId":"0fc0602f","text":notice_text}}}}}),
+        json!({"dir":"out","frame":{"type":"message_end","message":{"role":"custom","customType":"subagent-notify","display":false,"content":[{"type":"text","text":notice_body}],"details":{"agent":"scout","status":"completed","asyncToken":"/tmp/dedupe.async","notification":{"shortId":"0fc0602f","text":notice_text}}}}}),
+    ];
+    let fixture = frames
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let played = play(&fixture, None, Settings::default()).await;
+    let completed = played
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ProviderEvent::Subagent {
+                    event: burrow_provider::SubagentEvent::Upsert(upsert),
+                } if upsert.id == "call-dedupe"
+                    && upsert.status == Some(burrow_provider::SubagentStatus::Completed)
+            )
+        })
+        .count();
+    assert_eq!(
+        completed, 1,
+        "settlement delivered once: {:#?}",
+        played.events
+    );
+    let notice_rows = items(&played.events)
+        .into_iter()
+        .filter(|item| item["type"] == "tool_call" && item["name"] == "agent_message")
+        .count();
+    assert_eq!(
+        notice_rows, 1,
+        "notice row emitted once: {:#?}",
+        played.events
+    );
 }

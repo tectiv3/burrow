@@ -76,6 +76,10 @@ pub struct AgentSnapshot {
     /// What its CLI still runs between turns. Absent with nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_work: Option<BackgroundWork>,
+    /// Provider subagents plus managed children (`paseo.parent-agent-id`).
+    /// Absent on archived and non-live records, where it is not computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<AgentSubagentCounts>,
     /// What it started and still waits to hear from: its background work and
     /// the agents whose finish it is to be told (Paseo 0.21). Absent from a
     /// daemon that does not count it.
@@ -88,6 +92,15 @@ pub struct AgentSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundWork {
     pub count: u64,
+}
+
+/// `AgentSubagentCountsSchema`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSubagentCounts {
+    pub running: u64,
+    pub failed: u64,
+    pub total: u64,
 }
 
 impl AgentSnapshot {

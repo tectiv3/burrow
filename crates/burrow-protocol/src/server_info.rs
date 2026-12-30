@@ -137,6 +137,16 @@ pub mod feature {
     /// The latest archives as synced collections, which Paseo 0.21.3's app
     /// holds so its archive opens at once.
     pub const ARCHIVE_HEADS: &str = "archiveHeads";
+    /// Provider subagents: `agent.provider_subagents.list.request`.
+    pub const PROVIDER_SUBAGENTS: &str = "providerSubagents";
+    /// Rows carry `parentSubagentId` for nested subagents.
+    pub const PROVIDER_SUBAGENT_NESTING: &str = "providerSubagentNesting";
+    /// `agent.provider_subagents.clear.request`: clears terminal rows.
+    pub const PROVIDER_SUBAGENT_CLEAR: &str = "providerSubagentClear";
+    /// `agent.provider_subagents.archive.request` and `archivedAt` on rows.
+    pub const PROVIDER_SUBAGENT_ARCHIVE: &str = "providerSubagentArchive";
+    /// `agent.provider_subagents.timeline.get.request` serves projected rows.
+    pub const PROJECTED_SUBAGENT_TIMELINE: &str = "projectedSubagentTimeline";
     /// `workspace.recovery.inspect.request` and `.restore.request`: an
     /// archived workspace opened in Paseo's app says what unarchiving it
     /// takes, and does it.
@@ -190,6 +200,11 @@ pub const P0_FEATURES: &[&str] = &[
     feature::WORKSPACE_ARCHIVE_LIST,
     feature::ARCHIVE_HEADS,
     feature::WORKSPACE_RECOVERY,
+    feature::PROVIDER_SUBAGENTS,
+    feature::PROVIDER_SUBAGENT_NESTING,
+    feature::PROVIDER_SUBAGENT_CLEAR,
+    feature::PROVIDER_SUBAGENT_ARCHIVE,
+    feature::PROJECTED_SUBAGENT_TIMELINE,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -269,6 +284,16 @@ mod tests {
         ] {
             assert_eq!(payload["features"][archive], true, "{archive}");
         }
+        for flag in [
+            "providerSubagents",
+            "providerSubagentNesting",
+            "providerSubagentClear",
+            "providerSubagentArchive",
+            "projectedSubagentTimeline",
+        ] {
+            assert_eq!(payload["features"][flag], true, "{flag}");
+        }
+        assert!(payload["features"].get("providerSubagentControl").is_none());
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
     }
 }
