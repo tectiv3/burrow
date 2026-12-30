@@ -178,6 +178,7 @@ impl Provider for ClaudeProvider {
         Ok(ProviderSession {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 

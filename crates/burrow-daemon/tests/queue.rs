@@ -66,6 +66,7 @@ impl Provider for ExitsAfterTurn {
         Ok(Session {
             commands,
             events: session_events,
+            control: None,
         })
     }
 }

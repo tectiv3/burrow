@@ -25,6 +25,10 @@ pub mod process;
 pub mod sandbox;
 pub mod session_bus;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -225,6 +229,79 @@ impl SubagentStatus {
     }
 }
 
+/// What a provider can do with a live subagent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentControlAction {
+    Stop,
+    Background,
+}
+
+impl SubagentControlAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Background => "background",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "stop" => Self::Stop,
+            "background" => Self::Background,
+            _ => return None,
+        })
+    }
+}
+
+/// One row of a provider's live subagent listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentControlEntry {
+    pub id: String,
+    pub status: SubagentStatus,
+    pub capabilities: Vec<String>,
+}
+
+/// What became of one subagent control action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentControlOutcome {
+    Ok {
+        id: String,
+        status: SubagentStatus,
+    },
+    Refused {
+        id: String,
+        code: Option<String>,
+        reason: String,
+    },
+}
+
+/// What a provider session answers over its live control channel.
+pub type ControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The control operations a live provider session exposes to the daemon.
+pub trait SessionControl: Send + Sync + std::fmt::Debug {
+    fn list_subagent_controls(
+        &self,
+    ) -> ControlFuture<'_, Result<Vec<SubagentControlEntry>, String>>;
+
+    fn control_subagent(
+        &self,
+        action: SubagentControlAction,
+        control_id: &str,
+    ) -> ControlFuture<'_, SubagentControlOutcome>;
+
+    fn steer_queue(
+        &self,
+        id: &str,
+        text: &str,
+        images: Vec<Image>,
+    ) -> ControlFuture<'_, Result<bool, String>>;
+
+    fn steer_withdraw(&self, id: &str) -> ControlFuture<'_, Result<bool, String>>;
+
+    fn steer_clear(&self) -> ControlFuture<'_, Result<bool, String>>;
+}
+
 /// A sticky provider-subagent field: `None` leaves the stored value, `Some(None)`
 /// clears it, `Some(Some(value))` sets it.
 pub type Sticky<T> = Option<Option<T>>;
@@ -260,7 +337,6 @@ pub enum SubagentEvent {
         id: String,
     },
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     /// The provider bound its own session id (resumable later).
@@ -332,6 +408,10 @@ pub enum ProviderEvent {
 
     /// A provider subagent's descriptor or timeline changed.
     Subagent { event: SubagentEvent },
+    /// A tracked steer the provider released to its CLI.
+    SteerReleased { id: String },
+    /// A user entry the provider stored after taking a steer.
+    SubmittedUserEntry { entry: Value },
     /// The provider's own `AgentRuntimeInfo` (`provider`, `sessionId`,
     /// `model`, `thinkingOptionId`, `modeId`, `extra`), replacing what the
     /// daemon derived. A `thinkingOptionId` in it becomes the agent's
@@ -346,6 +426,7 @@ pub enum ProviderEvent {
 pub struct Session {
     pub commands: mpsc::UnboundedSender<Command>,
     pub events: mpsc::UnboundedReceiver<ProviderEvent>,
+    pub control: Option<Arc<dyn SessionControl>>,
 }
 
 #[derive(Debug, thiserror::Error)]

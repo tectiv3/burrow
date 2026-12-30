@@ -317,7 +317,13 @@ pub struct Loaded {
 
 impl Persist {
     pub fn open(home: &Path) -> io::Result<(Persist, Writer, Loaded)> {
-        for folder in ["agents", "timelines", "queues", "workspace-stats", "subagents"] {
+        for folder in [
+            "agents",
+            "timelines",
+            "queues",
+            "workspace-stats",
+            "subagents",
+        ] {
             burrow_provider::owner_only::folder(&home.join(folder))?;
         }
         let documents = read_subagent_documents(home)?;

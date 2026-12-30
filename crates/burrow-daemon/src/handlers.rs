@@ -202,7 +202,7 @@ pub fn handle(
                 .ok_or(Failure::Schema)
         }
         other if crate::subagents::KINDS.contains(&other) => {
-            crate::subagents::handle(daemon, other, &message).ok_or(Failure::Schema)
+            crate::subagents::handle(daemon, other, &message, late).ok_or(Failure::Schema)
         }
         other if agent_requests::KINDS.contains(&other) => {
             agent_requests::handle(daemon, other, &message, shape, late).ok_or(Failure::Schema)

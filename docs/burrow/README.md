@@ -73,7 +73,9 @@ It runs next to Paseo's daemon until it has proved as good or better. It uses it
   [compatibility.md](compatibility.md#codex).
 - **pi:** the user's own `pi` in its RPC mode, driven the way Paseo's pi provider drives it. The
   models pi is configured with, thinking levels, steer, interrupt, resume, extension dialogs as
-  questions, history from pi's session files, and the context meter all work.
+  questions, history from pi's session files, and the context meter all work. Its per-session
+  control bridge lives in a private temp directory; stale directories are swept at daemon start,
+  but one abandoned while its owning daemon stays alive (or after PID reuse) is kept until then.
 - **Antigravity:** the user's own `agy`, over the Agent Client Protocol (`agy acp`), as Paseo's
   plugin drives it. Models from `agy models`, model changes, steer, interrupt and resume work.
   Burrow starts it so that it runs every tool without asking.

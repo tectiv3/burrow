@@ -8,18 +8,27 @@
 //! Clearing or removing a row deletes both its descriptor and its timeline.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use burrow_protocol::envelope::session;
 use burrow_protocol::subagents::{
-    ArchiveRequest, ArchiveResponse, ArchivedSubagent, ClearRequest, ClearResponse, ListRequest,
-    ListResponse, ProviderSubagentDescriptor, ProviderSubagentStatus, TimelineRequest,
-    TimelineResponse, TimelineRow,
+    ArchiveRequest, ArchiveResponse, ArchivedSubagent, CONTROL_REQUEST, CONTROL_RESPONSE,
+    ClearRequest, ClearResponse, ListRequest, ListResponse,
+    PROVIDER_SUBAGENT_CONTROL_REFUSAL_CODES, ProviderSubagentAction, ProviderSubagentControlCode,
+    ProviderSubagentControlRequest, ProviderSubagentControlResponse, ProviderSubagentDescriptor,
+    ProviderSubagentStatus, TimelineRequest, TimelineResponse, TimelineRow,
 };
 use burrow_protocol::timeline::Direction;
-use burrow_provider::{Sticky, SubagentEvent, SubagentStatus, SubagentUpsert};
+use burrow_provider::{
+    Sticky, SubagentControlAction, SubagentControlEntry, SubagentControlOutcome, SubagentEvent,
+    SubagentStatus, SubagentUpsert,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::debug;
 
+use crate::agent_requests::Late;
 use crate::clock;
 use crate::daemon::Daemon;
 use crate::store::StoreEvent;
@@ -29,11 +38,16 @@ use crate::timeline::{Row, Timeline};
 /// daemon first observed it terminal.
 pub const PROVIDER_SUBAGENT_TERMINAL_RETENTION_MS: i64 = 5 * 60 * 1000;
 
+/// How long a list or timeline read waits for the live control channel to
+/// answer a capability refresh before falling back to the stored offer.
+const LIVE_CONTROL_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub const KINDS: &[&str] = &[
     "agent.provider_subagents.list.request",
     "agent.provider_subagents.clear.request",
     "agent.provider_subagents.archive.request",
     "agent.provider_subagents.timeline.get.request",
+    CONTROL_REQUEST,
 ];
 
 /// A stored provider-subagent row. `terminal_at`, `terminal_observed_at`
@@ -68,12 +82,14 @@ pub struct Descriptor {
     #[serde(default)]
     pub capabilities: Option<Vec<String>>,
     #[serde(default)]
+    pub control_channel: bool,
+    #[serde(default)]
     pub archived_at: Option<String>,
 }
 
 impl Descriptor {
-    /// The descriptor as the wire carries it. 4a has no control channel yet:
-    /// capabilities is always present and empty, and controlChannel false.
+    /// The descriptor as the wire carries it. `capabilities` is always
+    /// emitted, empty until a live control listing supplied them.
     pub fn payload(&self) -> ProviderSubagentDescriptor {
         ProviderSubagentDescriptor {
             id: self.id.clone(),
@@ -88,8 +104,8 @@ impl Descriptor {
             tool_call_id: self.tool_call_id.clone(),
             cwd: self.cwd.clone(),
             subtitle: self.subtitle.clone(),
-            capabilities: Vec::new(),
-            control_channel: false,
+            capabilities: self.capabilities.clone().unwrap_or_default(),
+            control_channel: self.control_channel,
             archived_at: self.archived_at.clone(),
         }
     }
@@ -468,6 +484,100 @@ impl SubagentsStore {
         Some(removed)
     }
 
+    /// Applies a live control observation to a stored row and returns it only
+    /// when something changed, so callers publish one update per mutation.
+    pub fn update_control(
+        &mut self,
+        parent_agent_id: &str,
+        id: &str,
+        status: Option<ProviderSubagentStatus>,
+        capabilities: Option<Vec<String>>,
+        control_channel: Option<bool>,
+        now: &str,
+    ) -> Option<Descriptor> {
+        let parent = self.parents.get_mut(parent_agent_id)?;
+        let descriptor = parent.descriptors.iter_mut().find(|d| d.id == id)?;
+        let mut changed = false;
+        if let Some(status) = status {
+            if descriptor.status != status {
+                descriptor.status = status;
+                descriptor.updated_at = now.to_string();
+                if status.is_terminal() {
+                    descriptor
+                        .terminal_at
+                        .get_or_insert_with(|| now.to_string());
+                    descriptor
+                        .terminal_observed_at
+                        .get_or_insert_with(|| now.to_string());
+                } else {
+                    descriptor.terminal_at = None;
+                    descriptor.terminal_observed_at = None;
+                    descriptor.archived_at = None;
+                }
+                changed = true;
+            } else if status == ProviderSubagentStatus::Running
+                && descriptor.archived_at.take().is_some()
+            {
+                changed = true;
+            }
+        }
+        if let Some(capabilities) = capabilities
+            && descriptor.capabilities.as_deref() != Some(capabilities.as_slice())
+        {
+            descriptor.capabilities = Some(capabilities);
+            changed = true;
+        }
+        if let Some(control_channel) = control_channel
+            && descriptor.control_channel != control_channel
+        {
+            descriptor.control_channel = control_channel;
+            changed = true;
+        }
+        changed.then(|| descriptor.clone())
+    }
+
+    /// Merges a live control listing into every stored row of `parent_agent_id`.
+    /// A missing channel clears control fields; a successful listing clears
+    /// capabilities for rows the provider no longer names; a failed listing
+    /// (`entries: None`) keeps the last capabilities but still reflects the
+    /// channel's existence.
+    pub fn refresh_live_control(
+        &mut self,
+        parent_agent_id: &str,
+        channel: bool,
+        entries: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        let Some(parent) = self.parents.get_mut(parent_agent_id) else {
+            return false;
+        };
+        let mut changed = false;
+        for descriptor in &mut parent.descriptors {
+            let control_channel = channel && descriptor.control_id.is_some();
+            if descriptor.control_channel != control_channel {
+                descriptor.control_channel = control_channel;
+                changed = true;
+            }
+            let capabilities = if !control_channel {
+                None
+            } else if let Some(entries) = entries {
+                Some(
+                    descriptor
+                        .control_id
+                        .as_ref()
+                        .and_then(|id| entries.get(id).cloned())
+                        .unwrap_or_default(),
+                )
+            } else {
+                descriptor.capabilities.clone()
+            };
+            if descriptor.capabilities != capabilities {
+                descriptor.capabilities = capabilities;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn timeline(&self, parent_agent_id: &str, id: &str) -> Option<&Timeline> {
         self.parents.get(parent_agent_id)?.timelines.get(id)
     }
@@ -527,6 +637,26 @@ fn resolve_upsert(
             None => previous_value,
         }
     };
+    let control_id = sticky(
+        update.control_id,
+        previous.and_then(|p| p.control_id.clone()),
+    );
+    let resumed = status_provided && !status.is_terminal() && previous_terminal;
+    let invalidate_control = control_id.is_none()
+        || previous.is_some_and(|p| p.control_id != control_id)
+        || resumed
+        || (status_provided && status.is_terminal());
+    let capabilities = match update.capabilities {
+        Some(Some(value)) => Some(value),
+        Some(None) => None,
+        None if invalidate_control => None,
+        None => previous.and_then(|p| p.capabilities.clone()),
+    };
+    let control_channel = if invalidate_control {
+        false
+    } else {
+        previous.is_some_and(|p| p.control_channel)
+    };
     Descriptor {
         id: update.id.clone(),
         parent_agent_id: parent_agent_id.to_string(),
@@ -551,15 +681,9 @@ fn resolve_upsert(
         ),
         cwd: sticky(update.cwd, previous.and_then(|p| p.cwd.clone())),
         subtitle: sticky(update.subtitle, previous.and_then(|p| p.subtitle.clone())),
-        control_id: sticky(
-            update.control_id,
-            previous.and_then(|p| p.control_id.clone()),
-        ),
-        capabilities: match update.capabilities {
-            Some(Some(value)) => Some(value),
-            Some(None) => None,
-            None => previous.and_then(|p| p.capabilities.clone()),
-        },
+        control_id,
+        capabilities,
+        control_channel,
         archived_at,
     }
 }
@@ -585,7 +709,7 @@ pub fn legacy_turn_speed_visible(item: &Value) -> bool {
 
 /// Applies one provider event received from a live session.
 pub fn apply_provider_event(daemon: &Daemon, parent_agent_id: &str, event: SubagentEvent) {
-    let _ = daemon.apply(|store| {
+    daemon.apply(|store| {
         // A deleted agent's session can still drain events; applying them
         // would recreate orphan subagent documents and timeline files.
         if !parent_exists(store, parent_agent_id) {
@@ -613,11 +737,21 @@ fn parent_exists(store: &crate::store::Store, parent_agent_id: &str) -> bool {
     store.agent(parent_agent_id).is_some()
 }
 
-pub fn handle(daemon: &Daemon, kind: &str, message: &Value) -> Option<Vec<Value>> {
+pub fn handle(
+    daemon: &Arc<Daemon>,
+    kind: &str,
+    message: &Value,
+    late: &Late,
+) -> Option<Vec<Value>> {
     Some(match kind {
         "agent.provider_subagents.list.request" => {
             let request: ListRequest = serde_json::from_value(message.clone()).ok()?;
-            list(daemon, request)
+            let daemon = daemon.clone();
+            let late = late.clone();
+            tokio::spawn(async move {
+                let _ = late.send(list(&daemon, request).await);
+            });
+            Vec::new()
         }
         "agent.provider_subagents.clear.request" => {
             let request: ClearRequest = serde_json::from_value(message.clone()).ok()?;
@@ -629,13 +763,282 @@ pub fn handle(daemon: &Daemon, kind: &str, message: &Value) -> Option<Vec<Value>
         }
         "agent.provider_subagents.timeline.get.request" => {
             let request: TimelineRequest = serde_json::from_value(message.clone()).ok()?;
-            timeline_get(daemon, request)
+            let daemon = daemon.clone();
+            let late = late.clone();
+            tokio::spawn(async move {
+                let _ = late.send(timeline_get(&daemon, request).await);
+            });
+            Vec::new()
+        }
+        CONTROL_REQUEST => {
+            let request: ProviderSubagentControlRequest =
+                serde_json::from_value(message.clone()).ok()?;
+            let daemon = daemon.clone();
+            let late = late.clone();
+            tokio::spawn(async move {
+                let _ = late.send(control(&daemon, request).await);
+            });
+            Vec::new()
         }
         _ => return None,
     })
 }
 
-fn list(daemon: &Daemon, request: ListRequest) -> Vec<Value> {
+#[derive(Debug, Default)]
+struct ControlResult {
+    ok: bool,
+    code: Option<ProviderSubagentControlCode>,
+    reason: Option<String>,
+    status: Option<ProviderSubagentStatus>,
+    capabilities: Option<Vec<String>>,
+}
+
+impl ControlResult {
+    fn refused(code: Option<ProviderSubagentControlCode>, reason: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code,
+            reason: Some(reason.into()),
+            status: None,
+            capabilities: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ControlRefresh {
+    channel: bool,
+    entries: Option<HashMap<String, Vec<String>>>,
+}
+
+fn filter_capabilities(capabilities: impl IntoIterator<Item = String>) -> Vec<String> {
+    capabilities
+        .into_iter()
+        .filter(|capability| matches!(capability.as_str(), "stop" | "background"))
+        .collect()
+}
+
+async fn control_refresh(daemon: &Arc<Daemon>, parent_agent_id: &str) -> ControlRefresh {
+    let Some(control) = daemon.agents.live_control(parent_agent_id) else {
+        return ControlRefresh {
+            channel: false,
+            entries: None,
+        };
+    };
+    match tokio::time::timeout(
+        LIVE_CONTROL_REFRESH_TIMEOUT,
+        control.list_subagent_controls(),
+    )
+    .await
+    {
+        Ok(Ok(entries)) => {
+            let entries = entries
+                .into_iter()
+                .map(|entry: SubagentControlEntry| {
+                    (entry.id, filter_capabilities(entry.capabilities))
+                })
+                .collect();
+            ControlRefresh {
+                channel: true,
+                entries: Some(entries),
+            }
+        }
+        Ok(Err(error)) => {
+            debug!(%error, parent_agent_id, "Provider subagent control listing failed");
+            ControlRefresh {
+                channel: true,
+                entries: None,
+            }
+        }
+        Err(_) => {
+            debug!(
+                parent_agent_id,
+                "Provider subagent control listing timed out"
+            );
+            ControlRefresh {
+                channel: true,
+                entries: None,
+            }
+        }
+    }
+}
+
+async fn control(daemon: &Arc<Daemon>, request: ProviderSubagentControlRequest) -> Value {
+    let result = control_inner(daemon, &request).await;
+    let reason = result.reason.clone();
+    let response = ProviderSubagentControlResponse {
+        request_id: request.request_id.clone(),
+        parent_agent_id: request.parent_agent_id.clone(),
+        subagent_id: request.subagent_id.clone(),
+        action: request.action,
+        accepted: Some(result.ok),
+        error: if result.ok {
+            None
+        } else {
+            Some(
+                reason
+                    .clone()
+                    .unwrap_or_else(|| "The provider refused the subagent control request.".into()),
+            )
+        },
+        ok: result.ok,
+        code: result.code,
+        reason,
+        status: result.status,
+        capabilities: result.capabilities,
+    };
+    session(
+        CONTROL_RESPONSE,
+        serde_json::to_value(response).unwrap_or(Value::Null),
+    )
+}
+
+async fn control_inner(
+    daemon: &Arc<Daemon>,
+    request: &ProviderSubagentControlRequest,
+) -> ControlResult {
+    let parent = daemon.read(|store| store.agent(&request.parent_agent_id).cloned());
+    let Some(parent) = parent else {
+        return ControlResult::refused(
+            None,
+            format!("Agent not found: {}", request.parent_agent_id),
+        );
+    };
+    if parent.archived_at.is_some() {
+        return ControlResult::refused(
+            None,
+            format!("Agent is archived: {}", request.parent_agent_id),
+        );
+    }
+    let Some(row) = daemon.read(|store| {
+        store
+            .subagents
+            .get(&request.parent_agent_id, &request.subagent_id)
+    }) else {
+        return ControlResult::refused(
+            Some(ProviderSubagentControlCode::SubagentMissing),
+            "This subagent is no longer listed for the agent.",
+        );
+    };
+    let Some(control_id) = row.control_id.clone() else {
+        return ControlResult::refused(
+            Some(ProviderSubagentControlCode::NoControlId),
+            format!(
+                "Provider '{}' reports this subagent without a way to control it.",
+                row.provider
+            ),
+        );
+    };
+    let control = match crate::agents::control_channel(daemon, &request.parent_agent_id) {
+        Ok(Some(control)) => control,
+        Ok(None) => {
+            return ControlResult::refused(
+                Some(ProviderSubagentControlCode::NoControlChannel),
+                format!(
+                    "Provider '{}' does not expose subagent controls.",
+                    row.provider
+                ),
+            );
+        }
+        Err(error) => return ControlResult::refused(None, error),
+    };
+    let action = match request.action {
+        ProviderSubagentAction::Stop => SubagentControlAction::Stop,
+        ProviderSubagentAction::Background => SubagentControlAction::Background,
+    };
+    let outcome_status = match control.control_subagent(action, &control_id).await {
+        SubagentControlOutcome::Refused { code, reason, .. } => {
+            let code = code.as_deref().and_then(parse_refusal_code);
+            return ControlResult::refused(code, reason);
+        }
+        SubagentControlOutcome::Ok { status, .. } => status,
+    };
+    let mut final_status = to_protocol_status(outcome_status);
+    let (capabilities, control_channel) = match tokio::time::timeout(
+        LIVE_CONTROL_REFRESH_TIMEOUT,
+        control.list_subagent_controls(),
+    )
+    .await
+    {
+        Ok(Ok(entries)) => {
+            if let Some(entry) = entries.into_iter().find(|entry| entry.id == control_id) {
+                final_status = to_protocol_status(entry.status);
+                (Some(filter_capabilities(entry.capabilities)), Some(true))
+            } else {
+                (Some(Vec::new()), Some(true))
+            }
+        }
+        Ok(Err(error)) => {
+            debug!(
+                %error,
+                parent_agent_id = request.parent_agent_id,
+                subagent_id = request.subagent_id,
+                "Provider subagent control refresh failed"
+            );
+            (None, None)
+        }
+        Err(_) => {
+            debug!(
+                parent_agent_id = request.parent_agent_id,
+                subagent_id = request.subagent_id,
+                "Provider subagent control refresh timed out"
+            );
+            (None, None)
+        }
+    };
+    let now = clock::now_iso();
+    daemon.apply(|store| {
+        let updated = store.subagents.update_control(
+            &request.parent_agent_id,
+            &request.subagent_id,
+            Some(final_status),
+            capabilities.clone(),
+            control_channel,
+            &now,
+        );
+        let Some(descriptor) = updated else {
+            return ((), Vec::new());
+        };
+        store.save_subagents(&request.parent_agent_id);
+        let mut events = vec![StoreEvent::Session {
+            kind: "agent.provider_subagents.update",
+            payload: json!({"kind": "upsert", "subagent": descriptor.payload()}),
+        }];
+        events.extend(store.refresh_parent_counts(&request.parent_agent_id));
+        ((), events)
+    });
+    ControlResult {
+        ok: true,
+        code: None,
+        reason: None,
+        status: Some(final_status),
+        capabilities,
+    }
+}
+
+fn parse_refusal_code(code: &str) -> Option<ProviderSubagentControlCode> {
+    if !PROVIDER_SUBAGENT_CONTROL_REFUSAL_CODES.contains(&code) {
+        return None;
+    }
+    Some(match code {
+        "subagent_missing" => ProviderSubagentControlCode::SubagentMissing,
+        "no_control_channel" => ProviderSubagentControlCode::NoControlChannel,
+        "no_control_id" => ProviderSubagentControlCode::NoControlId,
+        "unsupported_version" => ProviderSubagentControlCode::UnsupportedVersion,
+        _ => return None,
+    })
+}
+
+async fn list(daemon: &Arc<Daemon>, request: ListRequest) -> Value {
+    let parent_present = daemon.read(|store| parent_exists(store, &request.parent_agent_id));
+    let refresh = if parent_present {
+        control_refresh(daemon, &request.parent_agent_id).await
+    } else {
+        ControlRefresh {
+            channel: false,
+            entries: None,
+        }
+    };
     let payload = daemon.apply(|store| {
         let payload = if !parent_exists(store, &request.parent_agent_id) {
             ListResponse {
@@ -647,6 +1050,15 @@ fn list(daemon: &Daemon, request: ListRequest) -> Vec<Value> {
         } else {
             let now_ms = clock::now_ms();
             store.stamp_legacy_subagents(&request.parent_agent_id);
+            if parent_present
+                && store.subagents.refresh_live_control(
+                    &request.parent_agent_id,
+                    refresh.channel,
+                    refresh.entries.as_ref(),
+                )
+            {
+                store.save_subagents(&request.parent_agent_id);
+            }
             let parent_turn_ended = !has_in_flight_parent(store, &request.parent_agent_id);
             let subagents = store
                 .subagents
@@ -668,10 +1080,10 @@ fn list(daemon: &Daemon, request: ListRequest) -> Vec<Value> {
         };
         (payload, Vec::new())
     });
-    vec![session(
+    session(
         "agent.provider_subagents.list.response",
         serde_json::to_value(payload).unwrap_or(Value::Null),
-    )]
+    )
 }
 
 fn clear(daemon: &Daemon, request: ClearRequest) -> Vec<Value> {
@@ -776,7 +1188,7 @@ fn archive(daemon: &Daemon, request: ArchiveRequest) -> Vec<Value> {
     )]
 }
 
-fn timeline_get(daemon: &Daemon, request: TimelineRequest) -> Vec<Value> {
+async fn timeline_get(daemon: &Arc<Daemon>, request: TimelineRequest) -> Value {
     let direction = request.direction.unwrap_or(if request.cursor.is_some() {
         Direction::After
     } else {
@@ -790,6 +1202,21 @@ fn timeline_get(daemon: &Daemon, request: TimelineRequest) -> Vec<Value> {
         },
         |limit| limit as usize,
     );
+    let target_present = daemon.read(|store| {
+        parent_exists(store, &request.parent_agent_id)
+            && store
+                .subagents
+                .get(&request.parent_agent_id, &request.subagent_id)
+                .is_some()
+    });
+    let refresh = if target_present {
+        control_refresh(daemon, &request.parent_agent_id).await
+    } else {
+        ControlRefresh {
+            channel: false,
+            entries: None,
+        }
+    };
     let payload = daemon.apply(|store| {
         if !parent_exists(store, &request.parent_agent_id) {
             return (
@@ -804,6 +1231,15 @@ fn timeline_get(daemon: &Daemon, request: TimelineRequest) -> Vec<Value> {
             );
         }
         store.stamp_legacy_subagents(&request.parent_agent_id);
+        if target_present
+            && store.subagents.refresh_live_control(
+                &request.parent_agent_id,
+                refresh.channel,
+                refresh.entries.as_ref(),
+            )
+        {
+            store.save_subagents(&request.parent_agent_id);
+        }
         let Some(descriptor) = store
             .subagents
             .get(&request.parent_agent_id, &request.subagent_id)
@@ -862,10 +1298,10 @@ fn timeline_get(daemon: &Daemon, request: TimelineRequest) -> Vec<Value> {
             Vec::new(),
         )
     });
-    vec![session(
+    session(
         "agent.provider_subagents.timeline.get.response",
         serde_json::to_value(payload).unwrap_or(Value::Null),
-    )]
+    )
 }
 
 #[cfg(test)]
@@ -1226,5 +1662,132 @@ mod tests {
         assert_eq!(value["cwd"], Value::Null);
         assert_eq!(value["subtitle"], Value::Null);
         assert_eq!(value["archivedAt"], Value::Null);
+    }
+
+    #[test]
+    fn update_control_running_clears_archived_and_stale_terminal_stamps() {
+        let mut store = SubagentsStore::default();
+        store.upsert(
+            "parent-a",
+            upsert("child-1", SubagentStatus::Completed),
+            "2026-01-01T00:00:00.000Z",
+        );
+        store.archive_finished("parent-a", None, None, "2026-01-01T00:01:00.000Z");
+        assert!(
+            store
+                .get("parent-a", "child-1")
+                .unwrap()
+                .archived_at
+                .is_some()
+        );
+
+        let updated = store
+            .update_control(
+                "parent-a",
+                "child-1",
+                Some(ProviderSubagentStatus::Running),
+                Some(vec!["stop".into()]),
+                Some(true),
+                "2026-01-01T00:02:00.000Z",
+            )
+            .expect("changed");
+        assert_eq!(updated.status, ProviderSubagentStatus::Running);
+        assert_eq!(updated.archived_at, None);
+        assert_eq!(updated.terminal_at, None);
+        assert_eq!(updated.terminal_observed_at, None);
+        assert_eq!(updated.capabilities, Some(vec!["stop".into()]));
+        assert!(updated.control_channel);
+    }
+
+    #[test]
+    fn refresh_live_control_clears_missing_entries_and_no_channel() {
+        let mut store = SubagentsStore::default();
+        store.upsert(
+            "parent-a",
+            upsert("child-1", SubagentStatus::Running),
+            "2026-01-01T00:00:00.000Z",
+        );
+        let mut entries = HashMap::new();
+        entries.insert("run-child-1".to_string(), vec!["stop".to_string()]);
+        assert!(store.refresh_live_control("parent-a", true, Some(&entries)));
+        let row = store.get("parent-a", "child-1").unwrap();
+        assert_eq!(row.capabilities, Some(vec!["stop".into()]));
+        assert!(row.control_channel);
+        assert!(
+            !store.refresh_live_control("parent-a", true, Some(&entries)),
+            "unchanged refresh writes nothing"
+        );
+
+        // The channel answers but no longer lists the run.
+        assert!(store.refresh_live_control("parent-a", true, Some(&HashMap::new())));
+        let row = store.get("parent-a", "child-1").unwrap();
+        assert_eq!(row.capabilities, Some(Vec::new()));
+        assert!(row.control_channel);
+
+        // A failed listing keeps the last offer on the known channel.
+        store.refresh_live_control("parent-a", true, Some(&entries));
+        assert!(!store.refresh_live_control("parent-a", true, None));
+        let row = store.get("parent-a", "child-1").unwrap();
+        assert_eq!(row.capabilities, Some(vec!["stop".into()]));
+        assert!(row.control_channel);
+
+        // Without a live channel both fields are cleared.
+        assert!(store.refresh_live_control("parent-a", false, None));
+        let row = store.get("parent-a", "child-1").unwrap();
+        assert_eq!(row.capabilities, None);
+        assert!(!row.control_channel);
+    }
+
+    #[test]
+    fn live_refresh_ignores_child_without_control_id() {
+        let mut store = SubagentsStore::default();
+        let mut update = upsert("child-1", SubagentStatus::Running);
+        update.control_id = Some(None);
+        update.capabilities = Some(Some(vec!["stop".into()]));
+        store.upsert("parent-a", update, "2026-01-01T00:00:00.000Z");
+        assert!(store.refresh_live_control("parent-a", true, Some(&HashMap::new())));
+        let row = store.get("parent-a", "child-1").unwrap();
+        assert_eq!(row.capabilities, None);
+        assert!(!row.control_channel);
+    }
+
+    #[test]
+    fn resolve_upsert_drops_control_offer_for_new_run_or_terminal_status() {
+        let mut store = SubagentsStore::default();
+        let mut first = upsert("child-1", SubagentStatus::Running);
+        first.control_id = Some(Some("run-1".into()));
+        first.capabilities = Some(Some(vec!["stop".into()]));
+        store.upsert("parent-a", first, "2026-01-01T00:00:00.000Z");
+        let mut entries = HashMap::new();
+        entries.insert("run-1".to_string(), vec!["stop".to_string()]);
+        store.refresh_live_control("parent-a", true, Some(&entries));
+
+        // A presentation-only update keeps the refreshed offer.
+        let presentation = SubagentUpsert {
+            id: "child-1".into(),
+            provider: "pi".into(),
+            subtitle: Some(Some("scout".into())),
+            ..SubagentUpsert::default()
+        };
+        let kept = store.upsert("parent-a", presentation, "2026-01-01T00:00:01.000Z");
+        assert_eq!(kept.capabilities, Some(vec!["stop".into()]));
+        assert!(kept.control_channel);
+
+        // Terminal status clears the stale offer and channel.
+        let mut done = upsert("child-1", SubagentStatus::Completed);
+        done.control_id = None;
+        done.capabilities = None;
+        let terminal = store.upsert("parent-a", done, "2026-01-01T00:00:02.000Z");
+        assert_eq!(terminal.capabilities, None);
+        assert!(!terminal.control_channel);
+
+        // A new control id on a fresh running row also starts clear.
+        let mut second = upsert("child-1", SubagentStatus::Running);
+        second.control_id = Some(Some("run-2".into()));
+        second.capabilities = None;
+        store.refresh_live_control("parent-a", true, Some(&entries));
+        let renewed = store.upsert("parent-a", second, "2026-01-01T00:00:03.000Z");
+        assert_eq!(renewed.capabilities, None);
+        assert!(!renewed.control_channel);
     }
 }

@@ -113,6 +113,7 @@ impl Provider for EchoProvider {
         Ok(Session {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 }

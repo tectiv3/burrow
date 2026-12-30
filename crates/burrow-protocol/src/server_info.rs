@@ -168,15 +168,11 @@ pub mod feature {
     pub const PROVIDER_USAGE_LIST: &str = "providerUsageList";
     /// `status.usage_report_changed` live observations.
     pub const USAGE_REPORT_UPDATES: &str = "usageReportUpdates";
-
 }
 
 /// The fork-delta feature flags each port unit owns and advertises once its
 /// handler is implemented. None of these is in [`P0_FEATURES`] yet.
-pub const PORT_GATES: &[(&str, &[&str])] = &[
-    ("unit 4b", &[feature::PROVIDER_SUBAGENT_CONTROL]),
-    ("unit 5", &[feature::STEER_TRACKING]),
-];
+pub const PORT_GATES: &[(&str, &[&str])] = &[("unit 5", &[feature::STEER_TRACKING])];
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
 /// removing projects, and adding workspaces.
@@ -236,6 +232,8 @@ pub const P0_FEATURES: &[&str] = &[
     feature::PROVIDER_SUBAGENT_CLEAR,
     feature::PROVIDER_SUBAGENT_ARCHIVE,
     feature::PROJECTED_SUBAGENT_TIMELINE,
+    // Fork-delta: Pi bridge loopback control channel (unit 4b).
+    feature::PROVIDER_SUBAGENT_CONTROL,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -317,6 +315,7 @@ mod tests {
         assert_eq!(payload["features"]["checkoutDiffAll"], true);
         assert_eq!(payload["features"]["sandboxStatus"], true);
         assert_eq!(payload["features"]["commitGraph"], true);
+        assert_eq!(payload["features"]["providerSubagentControl"], true);
         for queue in [
             "agentActiveTurnBehaviors",
             "nonAgentMessageQueue",
@@ -333,7 +332,12 @@ mod tests {
         ] {
             assert_eq!(payload["features"][archive], true, "{archive}");
         }
-        for usage in ["usageSources", "providerUsageList", "usageReportUpdates", "sandboxStatus"] {
+        for usage in [
+            "usageSources",
+            "providerUsageList",
+            "usageReportUpdates",
+            "sandboxStatus",
+        ] {
             assert_eq!(payload["features"][usage], true, "{usage}");
         }
         for flag in [
@@ -345,7 +349,6 @@ mod tests {
         ] {
             assert_eq!(payload["features"][flag], true, "{flag}");
         }
-        assert!(payload["features"].get("providerSubagentControl").is_none());
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
         assert!(payload.as_object().unwrap().get("commit").is_none());
         for flag in PORT_GATES.iter().flat_map(|(_, flags)| flags.iter()) {
@@ -370,10 +373,7 @@ mod tests {
 
     #[test]
     fn port_gates_map_every_new_flag_to_exactly_one_unit() {
-        let expected: &[(&str, &[&str])] = &[
-            ("unit 4b", &["providerSubagentControl"]),
-            ("unit 5", &["steerTracking"]),
-        ];
+        let expected: &[(&str, &[&str])] = &[("unit 5", &["steerTracking"])];
         assert_eq!(PORT_GATES, expected);
         let mut seen: Vec<&str> = PORT_GATES
             .iter()
@@ -381,7 +381,7 @@ mod tests {
             .collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 1);
         for flag in ["usageSources", "providerUsageList", "usageReportUpdates"] {
             assert!(P0_FEATURES.contains(&flag), "{flag} must be advertised");
             assert!(!seen.contains(&flag), "{flag} must leave PORT_GATES");

@@ -233,6 +233,7 @@ pub(super) async fn run(
         Ok(session) => session,
         Err(error) => return Dispatch::Failed(error.to_string()),
     };
+    let control = session.control;
     let (commands, mut events) = (session.commands, session.events);
     // Up, or the chat stays where it was (Codex's M7 review 1).
     let mut early = match opened(&**provider, &mut events).await {
@@ -320,7 +321,15 @@ pub(super) async fn run(
         from: &from,
         named,
     };
-    let live = match commit(daemon, agent_id, &cell, batch, commands.clone(), moving) {
+    let live = match commit(
+        daemon,
+        agent_id,
+        &cell,
+        batch,
+        commands.clone(),
+        control,
+        moving,
+    ) {
         Ok(live) => live,
         Err(refused) => {
             let _ = commands.send(Command::Shutdown);
@@ -570,6 +579,7 @@ fn commit(
     cell: &Arc<AgentCell>,
     batch: &Batch,
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    control: Option<Arc<dyn burrow_provider::SessionControl>>,
     moving: Moving<'_>,
 ) -> Result<Arc<super::live::Live>, Dispatch> {
     let Moving {
@@ -658,7 +668,7 @@ fn commit(
         }
         (last_turn_number(store, agent_id), events)
     });
-    let live = install(cell, offered, commands, counted);
+    let live = install(cell, offered, commands, control, counted);
     drop(cells);
     // The old session's background work went with it, untold.
     daemon.waiting.changed(agent_id);

@@ -325,6 +325,11 @@ impl Agents {
         self.live(agent_id).is_some()
     }
 
+    /// The live session's control channel, without starting a session.
+    pub fn live_control(&self, agent_id: &str) -> Option<Arc<dyn burrow_provider::SessionControl>> {
+        self.live(agent_id)?.control.clone()
+    }
+
     /// The agent's cell, made on first use.
     fn cell(&self, agent_id: &str) -> Arc<AgentCell> {
         self.cell_in(&mut self.cells_map(), agent_id)
@@ -439,6 +444,16 @@ impl Agents {
 }
 
 // --- snapshot helpers ---------------------------------------------------
+
+/// The control channel of an agent's live session, starting it when it is
+/// closed: controlling a run needs the provider's runtime.
+pub(crate) fn control_channel(
+    daemon: &Arc<Daemon>,
+    agent_id: &str,
+) -> Result<Option<Arc<dyn burrow_provider::SessionControl>>, String> {
+    let live = live::ensure_live(daemon, agent_id)?;
+    Ok(live.control.clone())
+}
 
 pub(crate) fn capabilities(info: &ProviderInfo) -> AgentCapabilities {
     let c = info.capabilities;

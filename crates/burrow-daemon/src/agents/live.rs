@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use burrow_protocol::directory::{ActiveTurn, AgentStatus, AttentionReason};
 use burrow_provider::{
-    Command, Origin, Provider, ProviderEvent, ProviderInfo, SessionSpec, SteerAnswer, TurnToken,
+    Command, Origin, Provider, ProviderEvent, ProviderInfo, SessionControl, SessionSpec,
+    SteerAnswer, TurnToken,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
@@ -44,6 +45,8 @@ pub(super) struct Live {
     /// Which install of the provider's CLI it runs ([`super::Offered`]).
     pub(super) install: u64,
     pub(super) info: ProviderInfo,
+    /// The live session's control channel, when its provider exposes one.
+    pub(super) control: Option<Arc<dyn SessionControl>>,
     /// The agent's cell, which holds its run ([`Live::run`]).
     pub(super) cell: Arc<AgentCell>,
     /// The run a session has once another has replaced it: its own, so
@@ -151,7 +154,13 @@ pub(super) fn ensure_live(daemon: &Arc<Daemon>, agent_id: &str) -> Result<Arc<Li
     for item in opening {
         record(daemon, agent_id, None, item);
     }
-    let live = install(&cell, &offered, session.commands, turn_counter);
+    let live = install(
+        &cell,
+        &offered,
+        session.commands,
+        session.control,
+        turn_counter,
+    );
     drop(cells);
     run_session(daemon, agent_id, &cell, &live, Vec::new(), session.events);
     Ok(live)
@@ -193,6 +202,7 @@ pub(super) fn install(
     cell: &Arc<AgentCell>,
     offered: &Offered,
     commands: mpsc::UnboundedSender<Command>,
+    control: Option<Arc<dyn SessionControl>>,
     turn_counter: u64,
 ) -> Arc<Live> {
     let generation = cell.next_generation();
@@ -203,6 +213,7 @@ pub(super) fn install(
         provider: offered.provider.clone(),
         install: offered.install,
         info: offered.provider.info(),
+        control,
         cell: cell.clone(),
         orphan: Mutex::new(RunState::default()),
         ended: watch::channel(false).0,
@@ -352,6 +363,8 @@ async fn drive(
                 | ProviderEvent::BackgroundWork { .. }
                 | ProviderEvent::ModeChanged { .. }
                 | ProviderEvent::ModesAvailable { .. }
+                | ProviderEvent::SteerReleased { .. }
+                | ProviderEvent::SubmittedUserEntry { .. }
         );
         if aside {
             live.flush_whole(&daemon, &agent_id);
@@ -746,6 +759,16 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
         }
         ProviderEvent::Subagent { event } => {
             crate::subagents::apply_provider_event(daemon, agent_id, event);
+        }
+        ProviderEvent::SteerReleased { id } => {
+            debug!(agent_id, steer_id = %id, "provider released a tracked steer");
+        }
+        ProviderEvent::SubmittedUserEntry { entry } => {
+            debug!(
+                agent_id,
+                entry_id = ?entry["id"],
+                "provider stored a submitted user entry"
+            );
         }
         ProviderEvent::UsageUpdated { usage } => {
             update(daemon, agent_id, |agent| {

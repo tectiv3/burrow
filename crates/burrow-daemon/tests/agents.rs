@@ -1185,6 +1185,7 @@ impl burrow_provider::Provider for SessionReported {
         Ok(burrow_provider::Session {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 
@@ -1383,6 +1384,7 @@ impl burrow_provider::Provider for Install {
         Ok(burrow_provider::Session {
             commands: inner.commands,
             events: receiver,
+            control: None,
         })
     }
 }
@@ -1648,6 +1650,7 @@ impl burrow_provider::Provider for Recording {
         Ok(burrow_provider::Session {
             commands,
             events: event_rx,
+            control: None,
         })
     }
 }

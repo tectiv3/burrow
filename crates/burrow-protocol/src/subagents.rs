@@ -9,6 +9,32 @@ use serde_json::Value;
 
 use crate::timeline::{Direction, SeqRange, TimelineCursor, TimelineWindow};
 
+pub const LIST_REQUEST: &str = "agent.provider_subagents.list.request";
+pub const CLEAR_REQUEST: &str = "agent.provider_subagents.clear.request";
+pub const ARCHIVE_REQUEST: &str = "agent.provider_subagents.archive.request";
+pub const TIMELINE_REQUEST: &str = "agent.provider_subagents.timeline.get.request";
+pub const CONTROL_REQUEST: &str = "agent.provider_subagents.control.request";
+pub const CONTROL_RESPONSE: &str = "agent.provider_subagents.control.response";
+pub const UPDATE: &str = "agent.provider_subagents.update";
+
+/// Every inbound request kind this module models.
+pub const REQUEST_KINDS: &[&str] = &[
+    LIST_REQUEST,
+    CLEAR_REQUEST,
+    ARCHIVE_REQUEST,
+    TIMELINE_REQUEST,
+    CONTROL_REQUEST,
+];
+
+/// Machine-readable daemon refusals for a control request; provider
+/// refusals carry no code.
+pub const PROVIDER_SUBAGENT_CONTROL_REFUSAL_CODES: &[&str] = &[
+    "subagent_missing",
+    "no_control_channel",
+    "no_control_id",
+    "unsupported_version",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderSubagentStatus {
@@ -41,6 +67,54 @@ impl ProviderSubagentStatus {
             _ => return None,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderSubagentAction {
+    Stop,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSubagentControlCode {
+    SubagentMissing,
+    NoControlChannel,
+    NoControlId,
+    UnsupportedVersion,
+}
+
+/// `agent.provider_subagents.control.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentControlRequest {
+    pub request_id: String,
+    pub parent_agent_id: String,
+    pub subagent_id: String,
+    pub action: ProviderSubagentAction,
+}
+
+/// `agent.provider_subagents.control.response` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentControlResponse {
+    pub request_id: String,
+    pub parent_agent_id: String,
+    pub subagent_id: String,
+    pub action: ProviderSubagentAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<bool>,
+    pub error: Option<String>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ProviderSubagentControlCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ProviderSubagentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// `ProviderSubagentDescriptorPayloadSchema`. Every key is always emitted;
@@ -216,5 +290,61 @@ impl TimelineResponse {
             rows: Vec::new(),
             error: Some(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn control_request_and_response_use_the_shared_envelope() {
+        let request: ProviderSubagentControlRequest = serde_json::from_value(json!({
+            "type": CONTROL_REQUEST, "requestId": "r1", "parentAgentId": "p1",
+            "subagentId": "c1", "action": "background",
+        }))
+        .unwrap();
+        assert_eq!(request.action, ProviderSubagentAction::Background);
+        assert!(
+            serde_json::from_value::<ProviderSubagentControlRequest>(json!({
+                "requestId": "r2", "parentAgentId": "p1", "subagentId": "c1", "action": "kill",
+            }))
+            .is_err()
+        );
+        let success = ProviderSubagentControlResponse {
+            request_id: "r1".into(),
+            parent_agent_id: "p1".into(),
+            subagent_id: "c1".into(),
+            action: ProviderSubagentAction::Stop,
+            accepted: Some(true),
+            error: None,
+            ok: true,
+            code: None,
+            reason: None,
+            status: Some(ProviderSubagentStatus::Canceled),
+            capabilities: Some(vec!["stop".into()]),
+        };
+        assert_eq!(
+            serde_json::to_value(&success).unwrap(),
+            json!({
+                "requestId": "r1", "parentAgentId": "p1", "subagentId": "c1",
+                "action": "stop", "accepted": true, "error": null, "ok": true,
+                "status": "canceled", "capabilities": ["stop"],
+            })
+        );
+        for code in PROVIDER_SUBAGENT_CONTROL_REFUSAL_CODES {
+            let refused: ProviderSubagentControlResponse = serde_json::from_value(json!({
+                "requestId": "r", "parentAgentId": "p", "subagentId": "c",
+                "action": "stop", "accepted": false, "error": "no", "ok": false,
+                "code": code, "reason": "no",
+            }))
+            .unwrap();
+            assert_eq!(serde_json::to_value(refused).unwrap()["code"], json!(code));
+        }
+        assert_eq!(
+            serde_json::to_value(ProviderSubagentControlCode::UnsupportedVersion).unwrap(),
+            json!("unsupported_version")
+        );
     }
 }

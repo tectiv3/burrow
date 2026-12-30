@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use burrow_protocol::codes::DIRECTORY_TOMBSTONES;
 use burrow_protocol::directory::{
-    AgentSnapshot, AgentStatus, AttentionReason, Checkout, ProjectDescriptor, ProjectKind,
-    ProjectPlacement, StateBucket, SyncCursor, SyncMeta, SyncMode, SyncReason, SyncRemoval,
-    AgentWorkingCheckout, WorkspaceDescriptor, WorkspaceKind, WorktreeStat,
+    AgentSnapshot, AgentStatus, AgentWorkingCheckout, AttentionReason, Checkout, ProjectDescriptor,
+    ProjectKind, ProjectPlacement, StateBucket, SyncCursor, SyncMeta, SyncMode, SyncReason,
+    SyncRemoval, WorkspaceDescriptor, WorkspaceKind, WorktreeStat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -735,7 +735,10 @@ impl Store {
 
     /// Applies working checkouts restored off the async threads at startup,
     /// saving changed records without republishing directory events.
-    pub fn restore_working_checkouts(&mut self, updates: Vec<(String, Option<AgentWorkingCheckout>)>) {
+    pub fn restore_working_checkouts(
+        &mut self,
+        updates: Vec<(String, Option<AgentWorkingCheckout>)>,
+    ) {
         for (agent_id, checkout) in updates {
             if let Some(agent) = self.agents.get(&agent_id).cloned() {
                 if crate::working_checkout::same(agent.working_checkout.as_ref(), checkout.as_ref())
