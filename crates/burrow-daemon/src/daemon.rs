@@ -64,6 +64,9 @@ pub struct Config {
     /// Where Burrow's git worktrees go. Defaults to `<home>/worktrees`,
     /// or a temporary directory without a home.
     pub worktrees_root: Option<PathBuf>,
+    /// Paseo's home for the read-only config fallback. `main` sets this;
+    /// tests and embedders can set a temporary directory.
+    pub paseo_home: Option<PathBuf>,
     /// Where push notifications to Paseo's apps go (Expo's push service,
     /// [`crate::push::EXPO_PUSH_URL`]); `None` sends none.
     pub push_url: Option<String>,
@@ -155,6 +158,7 @@ impl Config {
             password_managed_by_env: false,
             timing: Timing::for_tests(),
             worktrees_root: None,
+            paseo_home: None,
             push_url: None,
             barriers: Default::default(),
         }
@@ -295,6 +299,8 @@ pub struct Daemon {
     pub connections: Arc<ConnectionRegistry>,
     /// Per-source password attempt backoff.
     pub password_limiter: PasswordAttemptLimiter,
+    /// Daemon config (`config.json`), with the wire snapshot and persistence.
+    pub daemon_config: crate::daemon_config::Store,
 }
 
 impl Daemon {
@@ -353,6 +359,17 @@ impl Daemon {
         let push_tokens = crate::push::Tokens::open(config.home.as_deref());
         let schedules = crate::schedules::Schedules::open(config.home.as_deref());
         let finish = crate::mcp::finish::Finish::open(config.home.as_deref());
+        let paseo_home = config.paseo_home.clone().or_else(|| {
+            std::env::var_os("PASEO_HOME").map(|_| {
+                let user_home = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                crate::paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home)
+            })
+        });
+        let daemon_config =
+            crate::daemon_config::Store::open(config.home.as_deref(), paseo_home.as_deref());
         store.server_id = config.server_id.clone();
         let agents = Agents::with_inbox(config.timing.inbox_quiet, config.timing.inbox_cap)
             .saved_by(store.persist().cloned())
@@ -386,6 +403,7 @@ impl Daemon {
             daemon_keypair,
             connections: Arc::new(ConnectionRegistry::default()),
             password_limiter: PasswordAttemptLimiter::new(),
+            daemon_config,
         })
     }
 
@@ -521,6 +539,18 @@ impl Daemon {
     /// The change feed. Subscribe before reading a snapshot.
     pub fn changes(&self) -> broadcast::Receiver<Arc<StoreEvent>> {
         self.events.subscribe()
+    }
+
+    /// Broadcasts a changed daemon config to `status.daemon_config_changed`
+    /// subscribers.
+    pub fn notify_daemon_config_changed(&self, config: Value) {
+        let _ = self.events.send(Arc::new(StoreEvent::Session {
+            kind: "status.daemon_config_changed",
+            payload: serde_json::json!({
+                "status": "daemon_config_changed",
+                "config": config,
+            }),
+        }));
     }
 
     /// Publishes the current access directory to `access.accounts.changed`

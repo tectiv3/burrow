@@ -32,6 +32,9 @@ pub struct CreateAgent {
     pub client_message_id: Option<String>,
     pub images: Vec<Image>,
     pub system_prompt: Option<String>,
+    /// Provider-specific options from a client or a profile; stored with the
+    /// agent and accepted by adapters that use them.
+    pub provider_options: Option<Value>,
     /// Set in its CLI's environment (`paseo run --env`), kept with it.
     pub env: BTreeMap<String, String>,
     /// With no `workspace_id`: make a new background workspace for it.
@@ -293,6 +296,13 @@ pub(crate) async fn create_then<R>(
         let mut config = serde_json::Map::new();
         if let Some(prompt) = &system_prompt {
             config.insert("systemPrompt".into(), prompt.clone().into());
+        }
+        if let Some(options) = &request.provider_options
+            && options
+                .as_object()
+                .is_some_and(|options| !options.is_empty())
+        {
+            config.insert("providerOptions".into(), options.clone());
         }
         if !env.is_empty() {
             config.insert("env".into(), json!(env));

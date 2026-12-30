@@ -7,10 +7,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use burrow_protocol::envelope::session;
+use burrow_protocol::access::Permission;
+use burrow_protocol::codes::rpc;
+use burrow_protocol::envelope::{rpc_error, session};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::access_requests::AccessCaller;
 use crate::agent_requests::Late;
 use crate::daemon::Daemon;
 
@@ -18,6 +21,9 @@ use crate::daemon::Daemon;
 pub const KINDS: &[&str] = &[
     "daemon.get_status.request",
     "daemon.get_pairing_offer.request",
+    "get_daemon_config_request",
+    "set_daemon_config_request",
+    "daemon.config.reload.request",
     "list_provider_models_request",
     "list_provider_features_request",
     "provider_diagnostic_request",
@@ -63,6 +69,7 @@ struct DraftConfig {
 /// `None`: the message did not validate.
 pub fn handle(
     daemon: &Arc<Daemon>,
+    caller: &AccessCaller,
     kind: &str,
     message: &Value,
     late: &Late,
@@ -80,6 +87,93 @@ pub fn handle(
             Some(Vec::new())
         };
     match kind {
+        "get_daemon_config_request" => {
+            let request: Plain = parse(message)?;
+            if !caller.permissions.contains(&Permission::DaemonRead) {
+                return Some(vec![rpc_error(
+                    &request.request_id,
+                    Some(kind),
+                    "Operation requires daemon.read permission",
+                    "permission_denied",
+                )]);
+            }
+            Some(vec![session(
+                "get_daemon_config_response",
+                json!({"requestId": request.request_id, "config": daemon.daemon_config.wire()}),
+            )])
+        }
+        "set_daemon_config_request" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SetConfig {
+                request_id: String,
+                config: Value,
+            }
+            let request: SetConfig = parse(message)?;
+            if !caller.permissions.contains(&Permission::DaemonManage) {
+                return Some(vec![rpc_error(
+                    &request.request_id,
+                    Some(kind),
+                    "Operation requires daemon.manage permission",
+                    "permission_denied",
+                )]);
+            }
+            match daemon.daemon_config.set(&request.config) {
+                Ok((config, changed)) => {
+                    if changed {
+                        daemon.notify_daemon_config_changed(config.clone());
+                    }
+                    Some(vec![session(
+                        "set_daemon_config_response",
+                        json!({"requestId": request.request_id, "config": config}),
+                    )])
+                }
+                Err(crate::daemon_config::ConfigError::Invalid(error)) => {
+                    // Paseo's inbound patch schema rejects malformed fields.
+                    let _ = error;
+                    None
+                }
+                Err(error) => Some(vec![rpc_error(
+                    &request.request_id,
+                    Some(kind),
+                    &error.to_string(),
+                    rpc::HANDLER_ERROR,
+                )]),
+            }
+        }
+        "daemon.config.reload.request" => {
+            let request: Plain = parse(message)?;
+            if !caller.permissions.contains(&Permission::DaemonManage) {
+                return Some(vec![rpc_error(
+                    &request.request_id,
+                    Some(kind),
+                    "Operation requires daemon.manage permission",
+                    "permission_denied",
+                )]);
+            }
+            match daemon.daemon_config.reload() {
+                Ok((config, result, changed)) => {
+                    if changed {
+                        daemon.notify_daemon_config_changed(config);
+                    }
+                    Some(vec![session(
+                        "daemon.config.reload.response",
+                        json!({
+                            "requestId": request.request_id,
+                            "appliedPaths": result.applied_paths,
+                            "restartRequiredPaths": result.restart_required_paths,
+                            "overrideControlledPaths": result.override_controlled_paths,
+                        }),
+                    )])
+                }
+                Err(error) => Some(vec![rpc_error(
+                    &request.request_id,
+                    Some(kind),
+                    &error.to_string(),
+                    rpc::HANDLER_ERROR,
+                )]),
+            }
+        }
         "daemon.get_status.request" => {
             let request: Plain = parse(message)?;
             reply_later(Box::pin(async move {

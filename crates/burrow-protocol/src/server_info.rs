@@ -168,6 +168,10 @@ pub mod feature {
     pub const PROVIDER_USAGE_LIST: &str = "providerUsageList";
     /// `status.usage_report_changed` live observations.
     pub const USAGE_REPORT_UPDATES: &str = "usageReportUpdates";
+    /// Agent profiles in daemon config (`agentProfiles`) and the config RPCs.
+    pub const AGENT_PROFILES: &str = "agentProfiles";
+    /// `agent.config.apply.request`: a whole agent config bundle in one call.
+    pub const AGENT_CONFIG_APPLY: &str = "agentConfigApply";
     /// The daemon has accounts and access RPCs (`access.*`).
     pub const DAEMON_ACCOUNTS: &str = "daemonAccounts";
     /// Host password and invite policy are independent: protected mode can be
@@ -236,6 +240,9 @@ pub const P0_FEATURES: &[&str] = &[
     feature::USAGE_SOURCES,
     feature::PROVIDER_USAGE_LIST,
     feature::USAGE_REPORT_UPDATES,
+    // Agent profiles and config RPCs.
+    feature::AGENT_PROFILES,
+    feature::AGENT_CONFIG_APPLY,
     // Invite access control, including independent host passwords.
     feature::DAEMON_ACCOUNTS,
     feature::INDEPENDENT_HOST_PASSWORD,
@@ -451,6 +458,8 @@ mod tests {
             assert!(payload.get(field).is_none(), "{field} must be omitted");
         }
         assert_eq!(payload.get("currentCredentialId"), Some(&Value::Null));
+        assert_eq!(payload["features"]["agentProfiles"], true);
+        assert_eq!(payload["features"]["agentConfigApply"], true);
         assert_eq!(payload["features"]["daemonAccounts"], true);
         assert_eq!(payload["features"]["independentHostPassword"], true);
     }

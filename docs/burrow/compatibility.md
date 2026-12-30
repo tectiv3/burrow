@@ -122,12 +122,25 @@ Still missing, by how often they come up:
   made and not again; a worktree removed by hand stays listed.
 - **Requests not answered:** `project rename`, `worktree create` and `worktree
   archive` (`run --new-workspace worktree` and `workspace archive` do the same),
-  `usage`, plugins, Hub, `reload` (the daemon's config), and `daemon stop` and `restart` given
-  `--host`.
+  `usage`, plugins, Hub, and `daemon stop` and `restart` given `--host`. Daemon config reads,
+  patches and reloads (`get_daemon_config_request`, `set_daemon_config_request`,
+  `daemon.config.reload.request`) are served, including `agentProfiles` and the other mutable
+  daemon settings.
 - **`run --output-schema`** is not enforced by the provider; only the CLI's own retry applies.
-- **Paseo's daemon settings** in `~/.paseo/config.json` are not read: a daemon-wide system
-  prompt, per-provider `env` and `command` overrides, `daemon.cors.allowedOrigins`, and
-  `daemon.auth.password`, a bcrypt hash Burrow cannot check. Burrow takes its password from
+- **Daemon config** is persisted at `$BURROW_HOME/config.json` in Paseo's
+  `{version: 1, daemon: {...}}` shape. While that file is absent, Paseo's
+  `$PASEO_HOME/config.json` is read as a read-only fallback, so existing `daemon.agentProfiles`
+  (and other mutable settings) show up immediately and are visible to `paseo-native`, official
+  clients and the `list_profiles` MCP tool. The first `set_daemon_config_request` writes a
+  complete Burrow config seeded from that effective config without touching Paseo's file.
+  `agentProfiles`, `terminalProfiles`, `appendSystemPrompt`, `resumePrompt` and other config
+  fields round-trip, preserving unknown fields. Malformed configs do not stop startup (a
+  warning is logged and defaults used); reload rejects invalid JSON/schema without applying
+  anything. `agentProfiles` and `agentConfigApply` are advertised:
+  `agent.config.apply.request` and `set_agent_feature_request` apply model, mode and thinking
+  and store provider options, though Burrow's provider adapters do not implement per-provider
+  feature controls (so `list_provider_features` stays empty). Paseo's
+  `daemon.auth.password` bcrypt hash is still not checked: Burrow takes its password from
   `PASEO_PASSWORD` or `--password-file` instead, and says at start when Paseo's config has one
   and Burrow has none ([the daemon password](#the-daemon-password-and-origins)).
 - **MCP servers** a client asks for are not passed to the agent (Burrow's own `paseo` server is;
@@ -197,8 +210,8 @@ made a child with `create_agent` and was told mid-session when it finished.
   `rename_workspace`, `create_agent`, `send_agent_prompt`, `get_agent_status`,
   `get_agent_activity`, `list_agents`, `cancel_agent`, `archive_agent`, `kill_agent`,
   `update_agent`, `set_agent_mode`, `list_pending_permissions`, `respond_to_permission`, the
-  schedule and heartbeat tools, `list_providers`, `list_models`, `list_profiles` (always empty)
-  and `inspect_provider`. Results carry `structuredContent` and Paseo's model-visible text (each
+  schedule and heartbeat tools, `list_providers`, `list_models`, `list_profiles` (the
+  effective daemon config's agent profiles) and `inspect_provider`. Results carry `structuredContent` and Paseo's model-visible text (each
   list's `_count` and `_ids`, then the JSON); errors are their message, as a thrown error is.
 - **Scoped to the calling agent,** as Paseo's are: what it makes is its child in its workspace,
   paths resolve against its directory, `list_agents` defaults to its directory, heartbeats are its

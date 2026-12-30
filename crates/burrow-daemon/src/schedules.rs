@@ -953,6 +953,10 @@ async fn to_new_agent(
             .get("systemPrompt")
             .and_then(Value::as_str)
             .map(str::to_string),
+        provider_options: config
+            .get("providerOptions")
+            .or_else(|| config.get("featureValues"))
+            .cloned(),
         env: BTreeMap::new(),
         background: false,
         agent_id: None,

@@ -507,3 +507,95 @@ pub async fn configure(
     });
     Ok(agent_id)
 }
+
+/// A bundle of config changes applied together, in order model -> mode ->
+/// thinking -> options. An omitted field is left alone; `null` clears model
+/// or thinking.
+#[derive(Debug, Default, Clone)]
+pub struct ConfigPatch {
+    pub model: Option<Option<String>>,
+    pub mode: Option<String>,
+    pub thinking: Option<Option<String>>,
+    pub options: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// `agent.config.apply.request`: applies a whole config bundle under the
+/// agent's operation lock, so steps do not interleave with a switch. A later
+/// failure leaves earlier steps applied, as Paseo's does.
+pub async fn apply_config(
+    daemon: &Arc<Daemon>,
+    key: &str,
+    patch: ConfigPatch,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let agent_id = resolve(daemon, key)?;
+    if let Some(mode) = patch.mode.as_deref()
+        && mode.trim().is_empty()
+    {
+        return Err("Mode ID cannot be empty".into());
+    }
+    let cell = daemon.agents.cell(&agent_id);
+    if expected.is_none() && cell.is_switching() {
+        return Err(format!(
+            "Cannot update settings while agent {agent_id} is switching providers without specifying expectedProvider"
+        ));
+    }
+    let _gate = cell.op.lock().await;
+    let provider = daemon.read(|store| store.find_agent(&agent_id).map(|a| a.provider.clone()));
+    if let (Some(expected), Some(provider)) = (expected, provider)
+        && provider != expected
+    {
+        return Err(format!(
+            "Cannot update settings for provider '{expected}' because agent {agent_id} is now using '{provider}'"
+        ));
+    }
+    let live = ensure_live(daemon, &agent_id)?;
+    if let Some(model) = patch.model {
+        let _ = live.commands.send(Command::SetModel(model.clone()));
+        update(daemon, &agent_id, |agent| agent.model = model);
+    }
+    if let Some(mode) = patch.mode {
+        takes_mode(daemon, &agent_id, Some(&live.info), &mode)?;
+        let _ = live.commands.send(Command::SetMode(mode.clone()));
+        update(daemon, &agent_id, |agent| {
+            agent.current_mode_id = Some(mode)
+        });
+    }
+    if let Some(thinking) = patch.thinking {
+        let _ = live.commands.send(Command::SetThinking(thinking.clone()));
+        update(daemon, &agent_id, |agent| {
+            agent.effective_thinking_option_id = thinking.clone();
+            agent.thinking_option_id = thinking;
+        });
+    }
+    if let Some(options) = patch.options
+        && !options.is_empty()
+    {
+        daemon.apply(|store| {
+            let mut config = (store.provider_config(&agent_id))
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut own = config
+                .get("providerOptions")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in options {
+                if value.is_null() {
+                    own.remove(&key);
+                } else {
+                    own.insert(key, value);
+                }
+            }
+            if own.is_empty() {
+                config.remove("providerOptions");
+            } else {
+                config.insert("providerOptions".into(), serde_json::Value::Object(own));
+            }
+            store.save_provider_config(&agent_id, serde_json::Value::Object(config));
+            ((), Vec::new())
+        });
+    }
+    Ok(agent_id)
+}

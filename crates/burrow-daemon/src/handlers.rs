@@ -212,7 +212,7 @@ pub fn handle(
             workspace_requests::handle(daemon, other, &message, late).ok_or(Failure::Schema)
         }
         other if daemon_requests::KINDS.contains(&other) => {
-            daemon_requests::handle(daemon, other, &message, late).ok_or(Failure::Schema)
+            daemon_requests::handle(daemon, caller, other, &message, late).ok_or(Failure::Schema)
         }
         other if crate::schedules::KINDS.contains(&other) => {
             crate::schedules::handle(daemon, other, &message, late).ok_or(Failure::Schema)

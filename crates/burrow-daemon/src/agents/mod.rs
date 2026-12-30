@@ -97,8 +97,8 @@ pub(crate) use queued::withdraw_notice;
 pub use queued::{promote_queued, read_queue, withdraw_queued};
 pub use receipt::TOP_LEVEL_QUEUED;
 pub use requests::{
-    Setting, archive, cancel, check_mode, configure, delete, detach, refresh, rename_and_label,
-    wait_for_finish, wait_for_turn,
+    ConfigPatch, Setting, apply_config, archive, cancel, check_mode, configure, delete, detach,
+    refresh, rename_and_label, wait_for_finish, wait_for_turn,
 };
 pub(crate) use switch::recover_all as recover_switches;
 pub(crate) use switch::sent as switch_sent;

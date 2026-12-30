@@ -41,14 +41,14 @@ outbound messages are `{type, payload}`. Both travel inside `{"type":"session","
 | `artifact` | D→C | Markdown/diff/image/code artifact | | P2 | |
 | `daemon.get_status.request` | C→D | Daemon status RPC | | P2 | |
 | `daemon.get_pairing_offer.request` | C→D | Pairing offer / QR | | P2 | |
-| `daemon.config.reload.request` | C→D | Reload `config.json` | | P2 | |
-| `get_daemon_config_request` / `set_daemon_config_request` | C→D | Read / patch mutable config | | P2 | |
+| `daemon.config.reload.request` | C→D | Re-read `config.json`; reply `{requestId, appliedPaths, restartRequiredPaths, overrideControlledPaths}` and push `daemon_config_changed` when changed | | P2 | done |
+| `get_daemon_config_request` / `set_daemon_config_request` | C→D | Read / patch mutable config (including `agentProfiles`, `terminalProfiles`; legacy `featureValues` folded into `options` and both returned) | | P2 | done |
 | `read_project_config_request` / `write_project_config_request` | C→D | Read / write a repo's `paseo.json` | | P2 | |
 | `diagnostics.request` | C→D | Diagnostics dump | | P2 | |
 | `shutdown_server_request` | C→D | Reply `status{shutdown_requested}` | | P2 | |
 | `restart_server_request` | C→D | Reply `status{restart_requested}`, then stop as on SIGTERM and start again in the same process (Unix) | yes | P2 | done |
 | `daemon.update.request` | C→D | Self-update; `daemon.update.progress`* then `.response` | | P2 | |
-| `status{daemon_config_changed\|plugin_catalog_changed\|plugin_settings_changed}` | D→C | Config and plugin changes (event subscription) | | P2 | |
+| `status{daemon_config_changed\|plugin_catalog_changed\|plugin_settings_changed}` | D→C | Config and plugin changes (event subscription); `daemon_config_changed` served | | P2 | done (daemon config) |
 
 ## 2. Subscriptions and directory sync
 
@@ -189,7 +189,7 @@ state), `0x05` restore. Slots are per socket.
 | `providers_snapshot_update` (D→C) | Snapshot changed (event subscription) | | P1 |
 | `refresh_providers_snapshot_request` | Force a re-probe | | P1 |
 | `set_agent_mode_request`, `set_agent_model_request`, `set_agent_thinking_request` | Switch mode / model / thinking level | yes | P1 |
-| `set_agent_feature_request`, `agent.config.apply.request` | Feature toggles; bundled config change | | P2 |
+| `set_agent_feature_request`, `agent.config.apply.request` | Feature toggles; bundled config change. Done: model/mode/thinking applied, options stored (adapters have no feature controls yet) | | P2 |
 | `list_provider_models_request`, `list_provider_modes_request`, `list_provider_features_request`, `list_available_providers_request` | Per-provider lists (pre-snapshot API) | | P2 |
 | `provider_diagnostic_request` | Diagnose a provider install | | P2 |
 

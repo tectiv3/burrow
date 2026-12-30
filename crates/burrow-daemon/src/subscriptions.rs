@@ -467,13 +467,14 @@ fn route_one(
             }
             payload.insert("subscriptionId".into(), id.into());
             // `status.*` event names subscribe to a `status` frame selected by
-            // `payload.status` (Paseo's `statusEventCategory`); usage report
-            // changes are the only one routed so far.
+            // `payload.status` (Paseo's `statusEventCategory`).
             let message = if *kind == burrow_protocol::usage::USAGE_REPORT_CHANGED_EVENT {
                 payload.insert(
                     "status".into(),
                     burrow_protocol::usage::USAGE_REPORT_CHANGED_STATUS.into(),
                 );
+                "status"
+            } else if *kind == "status.daemon_config_changed" {
                 "status"
             } else {
                 *kind

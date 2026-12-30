@@ -66,6 +66,8 @@ pub const KINDS: &[&str] = &[
     "set_agent_mode_request",
     "set_agent_model_request",
     "set_agent_thinking_request",
+    "set_agent_feature_request",
+    "agent.config.apply.request",
     "get_providers_snapshot_request",
     "refresh_providers_snapshot_request",
     "list_commands_request",
@@ -138,11 +140,27 @@ pub(crate) struct AgentConfig {
     pub title: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub provider_options: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    pub feature_values: Option<serde_json::Map<String, Value>>,
     /// COMPAT(configEnv): `burrow run --env` before 0.3.0 sent the
     /// environment here; Paseo's place is the request's own `env`. Remove
     /// in 0.4.0.
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
+}
+
+impl AgentConfig {
+    /// `featureValues` is a legacy alias for `providerOptions`; an explicit
+    /// `providerOptions` key wins, as Paseo folds it.
+    pub(crate) fn merged_provider_options(&self) -> Option<Value> {
+        let mut merged = self.feature_values.clone().unwrap_or_default();
+        if let Some(own) = &self.provider_options {
+            merged.extend(own.clone());
+        }
+        (!merged.is_empty()).then_some(Value::Object(merged))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -519,6 +537,50 @@ struct SetThinking {
     thinking_option_id: Option<String>,
     #[serde(default)]
     expected_provider: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyConfigRequest {
+    request_id: String,
+    agent_id: String,
+    config: ApplyConfigBody,
+    #[serde(default)]
+    expected_provider: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyConfigBody {
+    #[serde(default, deserialize_with = "double")]
+    model_id: Option<Option<String>>,
+    #[serde(default)]
+    mode_id: Option<String>,
+    #[serde(default, deserialize_with = "double")]
+    thinking_option_id: Option<Option<String>>,
+    #[serde(default)]
+    feature_values: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    options: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetFeature {
+    request_id: String,
+    agent_id: String,
+    feature_id: String,
+    value: Value,
+    #[serde(default)]
+    expected_provider: Option<String>,
+}
+
+fn double<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// `agent.provider.switch.request` (`AgentProviderSwitchRequestSchema`,
@@ -1093,6 +1155,63 @@ pub fn handle(
             };
             change.answer(daemon, spawn)
         }
+        "set_agent_feature_request" => {
+            let request: SetFeature = parse(message)?;
+            let mut options = serde_json::Map::new();
+            options.insert(request.feature_id, request.value);
+            let patch = agents::ConfigPatch {
+                options: Some(options),
+                ..agents::ConfigPatch::default()
+            };
+            spawn(Box::pin(async move {
+                agents::until_provider_of(&daemon, &request.agent_id).await;
+                let result = agents::apply_config(
+                    &daemon,
+                    &request.agent_id,
+                    patch,
+                    request.expected_provider.as_deref(),
+                )
+                .await;
+                vec![accepted_reply(
+                    "set_agent_feature_response",
+                    &request.request_id,
+                    &request.agent_id,
+                    result,
+                    false,
+                )]
+            }))
+        }
+        "agent.config.apply.request" => {
+            let request: ApplyConfigRequest = parse(message)?;
+            let body = request.config;
+            let mut options = body.feature_values.unwrap_or_default();
+            if let Some(own) = body.options {
+                options.extend(own);
+            }
+            let patch = agents::ConfigPatch {
+                model: body.model_id,
+                mode: body.mode_id,
+                thinking: body.thinking_option_id,
+                options: (!options.is_empty()).then_some(options),
+            };
+            spawn(Box::pin(async move {
+                agents::until_provider_of(&daemon, &request.agent_id).await;
+                let result = agents::apply_config(
+                    &daemon,
+                    &request.agent_id,
+                    patch,
+                    request.expected_provider.as_deref(),
+                )
+                .await;
+                vec![accepted_reply(
+                    "agent.config.apply.response",
+                    &request.request_id,
+                    &request.agent_id,
+                    result,
+                    true,
+                )]
+            }))
+        }
         // Paseo 0.19's provider switch (`session.ts:9924-10112` at v0.19.1).
         "agent.provider.switch.request" => {
             let mut request: SwitchRequest = parse(message)?;
@@ -1321,6 +1440,7 @@ async fn create_with_git(daemon: &Arc<Daemon>, request: Create) -> Result<AgentS
             .map_err(|err| err.to_string())??;
         }
     }
+    let provider_options = request.config.merged_provider_options();
     let created = agents::create(
         daemon,
         CreateAgent {
@@ -1336,6 +1456,7 @@ async fn create_with_git(daemon: &Arc<Daemon>, request: Create) -> Result<AgentS
             client_message_id: request.client_message_id,
             images: images(request.images),
             system_prompt: request.config.system_prompt,
+            provider_options,
             env: request.env.or(request.config.env).unwrap_or_default(),
             background: request.background == Some(true),
             agent_id: request.agent_id,

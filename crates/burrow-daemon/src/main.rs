@@ -1672,6 +1672,7 @@ async fn main() -> anyhow::Result<()> {
         password_managed_by_env,
         timing: daemon::Timing::default(),
         worktrees_root,
+        paseo_home: Some(paseo_home.clone()),
         push_url: (!args.no_push)
             .then(|| (args.push_url).unwrap_or_else(|| burrow_daemon::push::EXPO_PUSH_URL.into())),
         barriers: Default::default(),

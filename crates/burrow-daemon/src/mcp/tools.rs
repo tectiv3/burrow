@@ -188,8 +188,7 @@ async fn here(cx: Cx<'_>, name: &str, args: Value) -> Outcome {
         }
         "list_providers" => Ok(json!({"providers": providers(daemon)})),
         "list_models" => cx.list_models(parse(args)?),
-        // Burrow has no agent profiles (Paseo's `agentProfiles` setting).
-        "list_profiles" => Ok(json!({"profiles": []})),
+        "list_profiles" => Ok(json!({"profiles": daemon.daemon_config.agent_profiles()})),
         "inspect_provider" => {
             let args: InspectProviderArgs = parse(args)?;
             if let Ok((provider, _)) = provider_model(&args.provider) {
@@ -617,6 +616,8 @@ struct CreateSettings {
     mode_id: Option<String>,
     #[serde(default)]
     thinking_option_id: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
     #[serde(default)]
     features: Option<Map<String, Value>>,
 }
@@ -1063,9 +1064,10 @@ impl Cx<'_> {
         let (provider, model) = provider_model(&args.provider)?;
         let model = model.ok_or("provider must be provider/model, for example codex/gpt-5.4")?;
         let settings = args.settings.unwrap_or_default();
-        if settings.features.as_ref().is_some_and(|f| !f.is_empty()) {
-            return Err("Provider features are not supported by this host".into());
-        }
+        let provider_options = settings
+            .features
+            .filter(|features| !features.is_empty())
+            .map(Value::Object);
         let caller = self.caller_agent()?;
         let notify = args.notify_on_finish.unwrap_or(caller.is_some()) && caller.is_some();
         let (workspace_id, cwd) = match (&args.workspace_id, &caller, &args.cwd) {
@@ -1121,7 +1123,8 @@ impl Cx<'_> {
             initial_prompt: Some(prompt),
             client_message_id: Some(uuid::Uuid::new_v4().to_string()),
             images: Vec::new(),
-            system_prompt: None,
+            system_prompt: settings.system_prompt,
+            provider_options,
             env: BTreeMap::new(),
             background: false,
             agent_id: None,
@@ -1596,18 +1599,19 @@ impl Cx<'_> {
 
     async fn update_agent(&self, args: UpdateAgentArgs) -> Outcome {
         let settings = args.settings.unwrap_or_default();
-        if settings.features.as_ref().is_some_and(|f| !f.is_empty()) {
-            return Err("Provider features are not supported by this host".into());
-        }
         let (daemon, agent) = (self.daemon, &args.agent_id);
-        if let Some(mode) = settings.mode_id {
-            agents::configure(daemon, agent, Setting::Mode(mode), None).await?;
-        }
-        if let Some(model) = settings.model {
-            agents::configure(daemon, agent, Setting::Model(model), None).await?;
-        }
-        if let Some(thinking) = settings.thinking_option_id {
-            agents::configure(daemon, agent, Setting::Thinking(thinking), None).await?;
+        let patch = agents::ConfigPatch {
+            model: settings.model,
+            mode: settings.mode_id,
+            thinking: settings.thinking_option_id,
+            options: settings.features.filter(|features| !features.is_empty()),
+        };
+        if patch.model.is_some()
+            || patch.mode.is_some()
+            || patch.thinking.is_some()
+            || patch.options.is_some()
+        {
+            agents::apply_config(daemon, agent, patch, None).await?;
         }
         let named = args.name.as_deref().is_some_and(|n| !n.trim().is_empty());
         let labelled = args.labels.as_ref().is_some_and(|l| !l.is_empty());
