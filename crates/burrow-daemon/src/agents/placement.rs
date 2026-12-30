@@ -96,6 +96,7 @@ pub(crate) fn find_or_create_project(
 pub(crate) struct NewWorkspace {
     pub cwd: String,
     pub git: Option<GitFacts>,
+    pub worktree_stat: Option<burrow_protocol::directory::WorktreeStat>,
     pub background: bool,
     pub title: Option<String>,
     /// Its project; else the project rooted at `cwd`, made if missing.
@@ -142,6 +143,7 @@ pub(crate) fn new_workspace(
         pinned_at: None,
         labels: Vec::new(),
         git: workspace.git,
+        worktree_stat: workspace.worktree_stat,
         background: workspace.background,
         base_branch: workspace.base_branch,
         archived_at: None,

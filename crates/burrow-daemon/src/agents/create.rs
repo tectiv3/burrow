@@ -226,6 +226,7 @@ pub(crate) async fn create_then<R>(
         id: agent_id.clone(),
         provider: info.id.clone(),
         cwd: request.cwd.clone(),
+        working_checkout: None,
         workspace_id: None,
         model: request.model.clone(),
         features: Some(Vec::new()),

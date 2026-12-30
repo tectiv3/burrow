@@ -363,6 +363,7 @@ mod tests {
             pinned_at: None,
             labels: Vec::new(),
             git: None,
+            worktree_stat: None,
             background,
             base_branch: None,
             archived_at: None,

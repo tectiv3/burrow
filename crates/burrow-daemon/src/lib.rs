@@ -16,6 +16,7 @@ pub mod client;
 pub mod clock;
 pub mod coalesce;
 pub mod commands;
+pub mod commits;
 pub mod connection;
 pub mod daemon;
 pub mod daemon_requests;
@@ -51,7 +52,9 @@ pub mod synced;
 pub mod terminals;
 pub mod text_match;
 pub mod timeline;
+pub mod working_checkout;
 pub mod workspace_requests;
+pub mod worktree_stat;
 pub mod worktrees;
 
 pub use daemon::{Config, DEFAULT_LISTEN, Daemon};

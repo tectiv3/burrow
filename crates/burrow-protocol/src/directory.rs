@@ -19,6 +19,8 @@ pub struct AgentSnapshot {
     pub provider: String,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_checkout: Option<WorkingCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +315,16 @@ pub struct ProjectDescriptor {
     pub sync_seq: Option<u64>,
 }
 
+/// A linked worktree of the agent's own repository that its latest
+/// completed edit, write or shell call worked in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingCheckout {
+    pub path: String,
+    /// Null when HEAD is detached.
+    pub branch: Option<String>,
+}
+
 /// `WorkspaceDescriptorPayloadSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,6 +370,10 @@ pub struct WorkspaceDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_status: Option<String>,
     pub diff_stat: Option<Value>,
+    /// Uncommitted work against HEAD. Absent when unknown; zero is a known
+    /// clean tree, not an unknown value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_stat: Option<WorktreeStat>,
     pub scripts: Vec<Value>,
     pub git_runtime: Option<Value>,
     pub github_runtime: Option<Value>,
@@ -365,6 +381,14 @@ pub struct WorkspaceDescriptor {
     pub project: Option<ProjectPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_seq: Option<u64>,
+}
+
+/// `{additions, deletions}` of a checkout's uncommitted work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeStat {
+    pub additions: u64,
+    pub deletions: u64,
 }
 
 /// `{agent, project, syncSeq?}` in `fetch_agents_response.entries`.

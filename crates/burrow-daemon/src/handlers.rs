@@ -191,6 +191,9 @@ pub fn handle(
             crate::checkout_diff::handle(daemon, subs, shape, late, other, &message)
                 .ok_or(Failure::Schema)
         }
+        other if crate::commits::KINDS.contains(&other) => {
+            crate::commits::handle(other, &message, late).ok_or(Failure::Schema)
+        }
         other if crate::terminals::KINDS.contains(&other) => {
             crate::terminals::handle(daemon, subs, shape, late, other, &message)
                 .ok_or(Failure::Schema)
@@ -633,6 +636,7 @@ fn history_matches(
 }
 
 fn fetch_agent(daemon: &Daemon, request: FetchAgentRequest) -> Vec<Value> {
+    crate::working_checkout::revalidate_agent(daemon, &request.agent_id);
     let payload = daemon.read(|store| match store.find_agent(&request.agent_id) {
         Some(agent) => json!({
             "requestId": request.request_id,
@@ -677,10 +681,11 @@ fn workspace_matches(workspace: &WorkspaceDescriptor, query: &str) -> bool {
 }
 
 fn fetch_workspaces(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     subs: &mut Subscriptions,
     request: FetchWorkspacesRequest,
 ) -> Outcome {
+    crate::worktree_stat::refresh_workspaces(daemon);
     let subscribe = check_subscribe(&request.subscribe)?;
     if request.sync.is_some() && request.filter.is_some() {
         return Err(Failure::Rpc(

@@ -141,6 +141,8 @@ pub mod feature {
     /// archived workspace opened in Paseo's app says what unarchiving it
     /// takes, and does it.
     pub const WORKSPACE_RECOVERY: &str = "workspaceRecovery";
+    /// `checkout.commits.graph.request` (Paseo 0.21.6's commit explorer).
+    pub const COMMIT_GRAPH: &str = "commitGraph";
 }
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -190,6 +192,7 @@ pub const P0_FEATURES: &[&str] = &[
     feature::WORKSPACE_ARCHIVE_LIST,
     feature::ARCHIVE_HEADS,
     feature::WORKSPACE_RECOVERY,
+    feature::COMMIT_GRAPH,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -253,6 +256,7 @@ mod tests {
         assert_eq!(payload["features"]["importSessionWorkspaceTarget"], true);
         assert_eq!(payload["features"]["importSessionSearch"], true);
         assert_eq!(payload["features"]["checkoutDiffAll"], true);
+        assert_eq!(payload["features"]["commitGraph"], true);
         for queue in [
             "agentActiveTurnBehaviors",
             "nonAgentMessageQueue",

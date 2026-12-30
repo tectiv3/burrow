@@ -109,7 +109,15 @@ pub async fn import_session(
     // One change to the store, so a second import of the same session waits
     // for this one and is told it is imported, and nothing that can fail
     // comes after the workspace is made.
-    daemon.apply(|store| import_now(store, &info, &request, &cwd, read))
+    let imported = daemon.apply(|store| import_now(store, &info, &request, &cwd, read));
+    if let Ok((agent, size)) = imported {
+        crate::working_checkout::infer_and_apply(daemon, &agent.id).await;
+        let updated = daemon
+            .read(|store| store.agent(&agent.id).cloned())
+            .unwrap_or(agent);
+        return Ok((updated, size));
+    }
+    imported
 }
 
 /// The archived agent of the session, to bring back, when there is one; or
@@ -245,6 +253,7 @@ fn imported(
         id: ids::agent_id(),
         provider: info.id.clone(),
         cwd: cwd.to_string(),
+        working_checkout: None,
         workspace_id: Some(workspace_id),
         model: None,
         features: Some(Vec::new()),
