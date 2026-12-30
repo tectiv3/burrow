@@ -1,7 +1,7 @@
 [package]
 name = "burrow-provider-antigravity"
 description = "Runs the Antigravity CLI (agy) for Burrow, as an ACP agent"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

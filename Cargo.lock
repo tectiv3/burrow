@@ -278,7 +278,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burrow-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-provider-acp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "burrow-provider",
  "serde_json",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-provider-antigravity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "burrow-provider",
  "burrow-provider-acp",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-provider-claude"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "burrow-provider",
  "serde",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-provider-codex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "burrow-provider",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-provider-pi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "burrow-provider",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "burrow-tls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "rcgen",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "fleet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "paseo-client",
  "serde",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "paseo-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "burrow-protocol",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "paseo-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "indexmap",
  "regex",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
 ]

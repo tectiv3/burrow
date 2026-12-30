@@ -1,7 +1,7 @@
 [package]
 name = "burrow-provider-pi"
 description = "Runs the pi coding agent for Burrow, in its JSONL RPC mode"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
