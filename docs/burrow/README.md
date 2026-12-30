@@ -73,7 +73,9 @@ It runs next to Paseo's daemon until it has proved as good or better. It uses it
   [compatibility.md](compatibility.md#codex).
 - **pi:** the user's own `pi` in its RPC mode, driven the way Paseo's pi provider drives it. The
   models pi is configured with, thinking levels, steer, interrupt, resume, extension dialogs as
-  questions, history from pi's session files, and the context meter all work.
+  questions, history from pi's session files, and the context meter all work. Its per-session
+  control bridge lives in a private temp directory; stale directories are swept at daemon start,
+  but one abandoned while its owning daemon stays alive (or after PID reuse) is kept until then.
 - **Antigravity:** the user's own `agy`, over the Agent Client Protocol (`agy acp`), as Paseo's
   plugin drives it. Models from `agy models`, model changes, steer, interrupt and resume work.
   Burrow starts it so that it runs every tool without asking.
@@ -159,9 +161,24 @@ Reef.
 | `--opencode-bin`, `--no-opencode` | `opencode` on PATH | OpenCode is offered when found, run as `<bin> acp`. |
 | `--gemini-bin`, `--no-gemini` | `gemini` on PATH | Gemini CLI is offered when found, run as `<bin> --acp`. |
 | `--echo-provider` | off | A provider that answers from the prompt text, for trying clients without a model. |
+| `sandbox` | off | `burrow sandbox show\|edit\|exec -- --listen …`: macOS Seatbelt policy at `$XDG_CONFIG_HOME/paseo/sandbox.json`; a direct start refuses when it is enabled. Burrow's home (`--home`/`BURROW_HOME`) and `--worktrees-root` are granted read-write. See [install.md](install.md#macos-seatbelt-sandbox). |
 | `--server-id`, `--hostname`, `--advertise-version` | taken from home, the OS, and `<version>-burrow` | What `server_info` reports. |
 | `--seed-demo` | off | Adds a placeholder project and agent to an empty home. |
 | `--allow-host`, `--allow-origin` | none | Extra `Host` values, and the `Origin` values, to accept at upgrade. `--allow-origin` replaces the default, `https://app.paseo.sh`, as Paseo's `cors.allowedOrigins` does; `'*'` accepts any origin. |
+
+Sandbox notes:
+- `PASEO_SANDBOX`, `PASEO_SANDBOX_HASH` and `PASEO_PS_HELPER` are advisory claims that only
+  `burrow sandbox exec` sets; do not set them yourself. Setting `PASEO_SANDBOX=seatbelt` does not
+  sandbox the process: it bypasses the direct-start guard (letting a daemon start unsandboxed while
+  `sandbox.json` enables the sandbox), makes Claude run with its own sandbox disabled and Codex
+  with `sandbox_mode="danger-full-access"`, and points process-table queries at
+  `PASEO_PS_HELPER`. The pid lock's sandbox field is advisory too, since agents can edit it.
+- Custom `--claude-bin` / `--codex-bin` (and other command paths) under `$HOME` are not granted;
+  add the path to `read` in `sandbox.json`. A binary in a writable directory is ignored with a
+  warning.
+- On macOS keep `paseo-ps` beside `burrow`: `cargo build --release -p burrow-daemon` builds it as
+  `target/release/paseo-ps` (`target/<target>/release/paseo-ps` with `--target`), the Nix package
+  installs it beside `burrow`, and `packaging/burrow/upgrade-macos.sh` replaces it with the binary.
 
 Other settings:
 - `BURROW_LOG=debug` turns on verbose logs.

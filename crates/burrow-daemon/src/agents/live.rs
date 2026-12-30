@@ -170,7 +170,7 @@ pub(super) fn ensure_live(daemon: &Arc<Daemon>, agent_id: &str) -> Result<Arc<Li
 /// opened since): its conversation is taken from the provider's own
 /// records, once, while the agent's timeline is empty.
 pub(super) fn import_history(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     agent_id: &str,
     provider: &Arc<dyn Provider>,
     cwd: &str,
@@ -193,6 +193,7 @@ pub(super) fn import_history(
             .collect();
         ((), events)
     });
+    crate::working_checkout::infer_and_apply_later(daemon, agent_id);
 }
 
 /// Makes a session the agent's: a new generation, its run started afresh,
@@ -240,6 +241,7 @@ pub(super) fn run_session(
     events: mpsc::UnboundedReceiver<ProviderEvent>,
 ) {
     let info = live.info.clone();
+    daemon.apply(|store| (store.mark_live(agent_id), Vec::new()));
     // Published before the event loop runs. A turn the CLI starts while
     // this returns would otherwise be overwritten with idle.
     update(daemon, agent_id, |agent| {
@@ -315,6 +317,7 @@ async fn drive(
         }
         live.touch();
         if let ProviderEvent::Item { turn, item } = event {
+            crate::working_checkout::track(&daemon, &agent_id, &item);
             // A row names its turn as the adapter does; one that names
             // none is the running turn's.
             let turn = match turn {
@@ -355,10 +358,13 @@ async fn drive(
         let aside = matches!(
             event,
             ProviderEvent::UsageUpdated { .. }
+                | ProviderEvent::UsageObserved { .. }
                 | ProviderEvent::RuntimeInfo { .. }
                 | ProviderEvent::BackgroundWork { .. }
                 | ProviderEvent::ModeChanged { .. }
                 | ProviderEvent::ModesAvailable { .. }
+                | ProviderEvent::SteerReleased { .. }
+                | ProviderEvent::SubmittedUserEntry { .. }
         );
         if aside {
             live.flush_whole(&daemon, &agent_id);
@@ -406,6 +412,7 @@ pub(super) fn session_exited(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Li
             generation = live.generation,
             "the agent's CLI session ended"
         );
+        daemon.apply(|store| (store.mark_not_live(agent_id), Vec::new()));
         finish_turn(daemon, agent_id, live, None, TurnEnd::Closed);
         deny_pending(daemon, agent_id, live);
         update(daemon, agent_id, |agent| {
@@ -750,10 +757,29 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
                 agent.runtime_info = Some(info);
             });
         }
+        ProviderEvent::Subagent { event } => {
+            crate::subagents::apply_provider_event(daemon, agent_id, event);
+        }
+        ProviderEvent::SteerReleased { id } => {
+            debug!(agent_id, steer_id = %id, "provider released a tracked steer");
+        }
+        ProviderEvent::SubmittedUserEntry { entry } => {
+            debug!(
+                agent_id,
+                entry_id = ?entry["id"],
+                "provider stored a submitted user entry"
+            );
+        }
         ProviderEvent::UsageUpdated { usage } => {
             update(daemon, agent_id, |agent| {
                 agent.last_usage = Some(usage);
             });
+        }
+        ProviderEvent::UsageObserved {
+            source_id,
+            observation,
+        } => {
+            crate::usage::observe(daemon, agent_id, &source_id, &observation);
         }
         ProviderEvent::TurnCompleted { turn, usage } => {
             finish_turn(daemon, agent_id, live, turn, TurnEnd::Completed(usage));

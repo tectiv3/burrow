@@ -650,6 +650,39 @@ async fn a_lost_session_starts_over_without_resume() {
 }
 
 #[tokio::test]
+async fn rate_limit_events_observe_usage_and_name_a_rejected_turns_code() {
+    let played = play(
+        include_str!("fixtures/rate_limit.jsonl"),
+        Some("sess-1"),
+        None,
+    )
+    .await;
+    let observed = played
+        .events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::UsageObserved {
+                source_id,
+                observation,
+            } if source_id == "claude" => Some(observation.clone()),
+            _ => None,
+        })
+        .expect("a usage observation");
+    let windows = observed["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["id"], "five_hour");
+    assert_eq!(windows[0]["usedPct"], 73);
+    assert_eq!(windows[0]["tone"], "warning");
+    assert_eq!(windows[1]["id"], "weekly");
+    assert_eq!(windows[1]["usedPct"], 90);
+    let failed = played.events.iter().find_map(|event| match event {
+        ProviderEvent::TurnFailed { code, .. } => Some(code.clone()),
+        _ => None,
+    });
+    assert_eq!(failed, Some(Some("rate_limit".into())));
+}
+
+#[tokio::test]
 async fn an_error_reported_as_success_fails_the_turn_without_a_code() {
     let played = play(
         include_str!("fixtures/api_error.jsonl"),

@@ -127,6 +127,7 @@ fn fast_timeouts() -> ControlTimeouts {
         discovery_poll: Duration::from_millis(10),
         event_reconnect: Duration::from_millis(80),
         event_discovery: Duration::from_millis(200),
+        event_headers: Duration::from_millis(200),
     }
 }
 
@@ -335,6 +336,36 @@ async fn first_request_waits_for_discovery_and_polls() {
 }
 
 #[tokio::test]
+async fn request_timeout_starts_after_discovery() {
+    let token = "e".repeat(64);
+    let handler: Handler = Arc::new(|_request, stream| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            respond_json(stream, 200, &json!({"ok": true})).await;
+        })
+    });
+    let server = FakeServer::start(handler, &token).await;
+    std::fs::remove_file(&server.discovery).unwrap();
+    let mut timeouts = fast_timeouts();
+    timeouts.request = Duration::from_millis(300);
+    timeouts.discovery_wait = Duration::from_millis(400);
+    timeouts.discovery_poll = Duration::from_millis(10);
+    let client = Arc::new(PiControlClient::new(server.discovery.clone()).with_timeouts(timeouts));
+    let discovery = server.discovery.clone();
+    let port = server.port;
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        write_discovery(&discovery, port, &token, std::process::id());
+    });
+    let reply = client
+        .request(json!({"op": "ping"}), Duration::from_millis(300))
+        .await
+        .expect("discovery time must not count against the request");
+    writer.await.unwrap();
+    assert_eq!(reply["ok"], true);
+}
+
+#[tokio::test]
 async fn discovery_is_reread_each_request_and_token_rotates() {
     let handler = json_handler(|request| {
         let body = request.json();
@@ -520,6 +551,67 @@ async fn non_2xx_json_error_propagates_and_bad_responses_are_unavailable() {
         matches!(&error, ControlError::Unavailable(m) if m.contains("too large")),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn malformed_http_responses_map_to_no_control_channel() {
+    let raw = Arc::new(Mutex::new(String::new()));
+    let handler: Handler = {
+        let raw = raw.clone();
+        Arc::new(move |_request, mut stream: TcpStream| {
+            let raw = raw.clone();
+            Box::pin(async move {
+                let raw = raw.lock().unwrap().clone();
+                let _ = stream.write_all(raw.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            })
+        })
+    };
+    let server = FakeServer::start(handler, "token").await;
+    let client = server.client();
+    let long_header = format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n{{}}", "a".repeat(9000));
+    let responses = [
+        ("garbage\r\n\r\n".to_string(), "no HTTP status"),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n".to_string(),
+            "inside its headers",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nnot-hex\r\n".to_string(),
+            "bad chunk size",
+        ),
+        (long_header, "too long"),
+    ];
+
+    for (response, expected) in responses {
+        *raw.lock().unwrap() = response;
+        let error = client
+            .request(json!({"op": "x"}), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ControlError::Unavailable(message) if message.contains(expected)),
+            "{expected}: {error:?}"
+        );
+        let list = client.list_subagent_controls().await.unwrap_err();
+        assert!(
+            matches!(&list, ControlError::Unavailable(message) if message.contains("Pi control endpoint is unavailable")),
+            "{expected}: {list:?}"
+        );
+        match client
+            .control_subagent(SubagentControlAction::Stop, "run-1")
+            .await
+        {
+            burrow_provider::SubagentControlOutcome::Refused { code, reason, .. } => {
+                assert_eq!(code.as_deref(), Some("no_control_channel"), "{expected}");
+                assert!(
+                    reason.contains("Pi control endpoint is unavailable"),
+                    "{expected}: {reason}"
+                );
+            }
+            other => panic!("{expected}: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -728,6 +820,46 @@ async fn event_stream_reconnects_and_skips_malformed_lines() {
     client.close();
     let closed = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
     assert!(closed.is_none());
+    let _ = tokio::time::timeout(WAIT, handle).await;
+}
+
+#[tokio::test]
+async fn event_stream_header_timeout_reconnects() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let handler: Handler = {
+        let connections = connections.clone();
+        Arc::new(move |request: Request, mut stream: TcpStream| {
+            let connections = connections.clone();
+            Box::pin(async move {
+                if request.method != "GET" || request.path != CONTROL_EVENTS_PATH {
+                    respond_raw_json(stream, 404, r#"{"error":"Not Found"}"#).await;
+                    return;
+                }
+                let number = connections.fetch_add(1, Ordering::SeqCst) + 1;
+                if number == 1 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return;
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes()).await;
+                write_chunk(&mut stream, "{\"type\":\"steer_released\",\"id\":\"m1\"}\n").await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            })
+        })
+    };
+    let server = FakeServer::start(handler, "token").await;
+    let mut timeouts = fast_timeouts();
+    timeouts.event_headers = Duration::from_millis(100);
+    timeouts.event_reconnect = Duration::from_millis(50);
+    let client = Arc::new(PiControlClient::new(server.discovery.clone()).with_timeouts(timeouts));
+    let (mut events, handle) = client.subscribe_events();
+    let event = tokio::time::timeout(WAIT, events.recv())
+        .await
+        .expect("event in time")
+        .expect("event");
+    assert_eq!(event["type"], "steer_released");
+    assert!(connections.load(Ordering::SeqCst) >= 2);
+    client.close();
     let _ = tokio::time::timeout(WAIT, handle).await;
 }
 

@@ -28,6 +28,12 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if burrow_provider::sandbox::is_seatbelt_sandboxed() {
+            command.args([
+                "-c",
+                &format!("sandbox_mode=\"{}\"", crate::SANDBOXED_CODEX_SANDBOX_MODE),
+            ]);
+        }
         if let Some(cwd) = cwd.filter(|c| c.is_dir()) {
             command.current_dir(cwd);
         }

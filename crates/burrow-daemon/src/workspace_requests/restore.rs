@@ -149,6 +149,7 @@ async fn restore(daemon: &Arc<Daemon>, workspace_id: &str) -> Result<(), String>
         })
         .await);
     }
+    daemon.worktree_stats.invalidate(Path::new(&workspace.cwd));
     let saving = daemon.clone();
     (blocking(move || saving.flush()).await)
         .map_err(|error| format!("Workspace unarchived but not saved: {error}"))?;

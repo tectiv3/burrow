@@ -7,11 +7,16 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::control::CONTROL_DISCOVERY_FILENAME;
 
 pub const BRIDGE_DIR_PREFIX: &str = "paseo-pi-extension-";
 pub const EXTENSION_FILENAME: &str = "paseo-integration.mjs";
+pub const OWNER_FILENAME: &str = "paseo-owner.json";
+/// A directory younger than this is never swept: another daemon may have
+/// just created it and not written its owner file yet.
+const STALE_BRIDGE_GRACE: Duration = Duration::from_secs(5 * 60);
 const DISCOVERY_PLACEHOLDER: &str = "__BURROW_CONTROL_DISCOVERY_PATH__";
 const BRIDGE_TEMPLATE: &str = include_str!("bridge.mjs");
 
@@ -51,7 +56,9 @@ impl BridgeDir {
             }
             let extension = dir.join(EXTENSION_FILENAME);
             let discovery = dir.join(CONTROL_DISCOVERY_FILENAME);
-            let write = write_private_file(&extension, &render_bridge_source(&discovery));
+            let owner = dir.join(OWNER_FILENAME);
+            let write = write_private_file(&owner, &owner_contents())
+                .and_then(|()| write_private_file(&extension, &render_bridge_source(&discovery)));
             match write {
                 Ok(()) => {
                     return Ok(Self {
@@ -116,9 +123,17 @@ fn write_private_file(path: &Path, contents: &str) -> io::Result<()> {
     std::fs::write(path, contents)
 }
 
+fn owner_contents() -> String {
+    format!("{{\"pid\":{}}}", std::process::id())
+}
+
 /// Removes `paseo-pi-extension-*` folders left by sessions whose process is
-/// gone. A live session's discovery file names its Pi pid, which protects it
-/// from another daemon's sweep.
+/// gone. Fresh folders and folders owned by a live Burrow or Pi process are
+/// kept so parallel daemons and Pi restarts never lose a live bridge.
+///
+/// Ownership is only a PID check: a directory abandoned while its creating
+/// daemon stays alive, or whose owner PID was reused, is kept until a later
+/// daemon start sweeps it.
 pub fn cleanup_stale_bridge_dirs() {
     cleanup_stale_bridge_dirs_in(&std::env::temp_dir());
 }
@@ -139,23 +154,35 @@ pub fn cleanup_stale_bridge_dirs_in(root: &Path) {
         if !dir.is_dir() {
             continue;
         }
-        if is_stale(&dir) {
+        if is_stale(&dir, SystemTime::now()) {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
 
-fn is_stale(dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join(CONTROL_DISCOVERY_FILENAME)) else {
-        return true;
+// A live owner PID is treated as proof the bridge may still be in use; this
+// cannot tell an abandoned session from an active one, or a reused PID from
+// the original owner.
+fn is_stale(dir: &Path, now: SystemTime) -> bool {
+    let Ok(metadata) = std::fs::metadata(dir) else {
+        return false;
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return true;
-    };
-    let Some(pid) = value["pid"].as_u64() else {
-        return true;
-    };
-    !process_alive(pid)
+    if let Ok(modified) = metadata.modified()
+        && now.duration_since(modified).unwrap_or_default() < STALE_BRIDGE_GRACE
+    {
+        return false;
+    }
+    let owner = read_pid(&dir.join(OWNER_FILENAME));
+    if owner.is_some_and(process_alive) {
+        return false;
+    }
+    !read_pid(&dir.join(CONTROL_DISCOVERY_FILENAME)).is_some_and(process_alive)
+}
+
+fn read_pid(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value["pid"].as_u64()
 }
 
 #[cfg(unix)]
@@ -218,14 +245,22 @@ mod tests {
     }
 
     #[test]
-    fn stale_bridge_dirs_are_swept_but_live_ones_kept() {
+    fn stale_bridge_dirs_are_swept_but_fresh_and_live_ones_kept() {
         let root = std::env::temp_dir().join(format!(
             "burrow-bridge-sweep-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let make_old = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
         let stale = root.join(format!("{BRIDGE_DIR_PREFIX}stale"));
         std::fs::create_dir_all(&stale).unwrap();
+        make_old(&stale);
         let dead = root.join(format!("{BRIDGE_DIR_PREFIX}dead"));
         std::fs::create_dir_all(&dead).unwrap();
         std::fs::write(
@@ -233,6 +268,7 @@ mod tests {
             r#"{"version":1,"port":1,"token":"t","pid":99999999}"#,
         )
         .unwrap();
+        make_old(&dead);
         let live = root.join(format!("{BRIDGE_DIR_PREFIX}live"));
         std::fs::create_dir_all(&live).unwrap();
         std::fs::write(
@@ -243,12 +279,28 @@ mod tests {
             ),
         )
         .unwrap();
+        make_old(&live);
+        let owned = root.join(format!("{BRIDGE_DIR_PREFIX}owned"));
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::write(
+            owned.join(OWNER_FILENAME),
+            format!(r#"{{"pid":{}}}"#, std::process::id()),
+        )
+        .unwrap();
+        make_old(&owned);
+        let fresh = root.join(format!("{BRIDGE_DIR_PREFIX}fresh"));
+        std::fs::create_dir_all(&fresh).unwrap();
         let other = root.join("not-a-bridge");
         std::fs::create_dir_all(&other).unwrap();
         cleanup_stale_bridge_dirs_in(&root);
         assert!(!stale.exists());
         assert!(!dead.exists());
         assert!(live.exists());
+        assert!(
+            owned.exists(),
+            "live Burrow owner keeps the dir during a Pi restart"
+        );
+        assert!(fresh.exists(), "a fresh dir may belong to another daemon");
         assert!(other.exists());
         std::fs::remove_dir_all(root).unwrap();
     }

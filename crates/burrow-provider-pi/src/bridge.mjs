@@ -800,6 +800,8 @@ export default function paseoIntegration(pi) {
 
   pi.on("session_shutdown", async () => {
     detachBgRun();
+    heldSteers.length = 0;
+    submittedUserMessages.length = 0;
     piControlContext = undefined;
     stopControlServer();
   });

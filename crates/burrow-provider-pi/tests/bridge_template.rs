@@ -1,14 +1,25 @@
-//! Smoke test for the embedded control-only Pi extension, run under Node
-//! when one is on PATH.
+//! Smoke tests for the embedded control-only Pi extension. They run under
+//! Node when one is on PATH and print a SKIP line when it is absent.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use burrow_provider_pi::bridge::BridgeDir;
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn the_generated_bridge_extension_serves_control_and_cleans_up() {
-    let Some(node) = which("node") else {
-        eprintln!("node not found; skipping bridge template smoke test");
+    let Some(node) = node() else {
+        eprintln!(
+            "SKIP the_generated_bridge_extension_serves_control_and_cleans_up: node not on PATH"
+        );
         return;
     };
     let bridge = BridgeDir::create().expect("bridge dir");
@@ -27,10 +38,10 @@ fn the_generated_bridge_extension_serves_control_and_cleans_up() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("bridge smoke ok"));
 }
 
-fn which(program: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
+fn node() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
+        .map(|dir| dir.join("node"))
         .find(|candidate| candidate.is_file())
 }
 
@@ -41,20 +52,22 @@ async fn the_rust_client_talks_to_the_generated_extension() {
     use burrow_provider::SubagentControlAction;
     use burrow_provider_pi::control::{ControlTimeouts, PiControlClient};
 
-    let Some(node) = which("node") else {
-        eprintln!("node not found; skipping bridge template smoke test");
+    let Some(node) = node() else {
+        eprintln!("SKIP the_rust_client_talks_to_the_generated_extension: node not on PATH");
         return;
     };
     let bridge = BridgeDir::create().expect("bridge dir");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bridge_smoke.mjs");
-    let mut child = std::process::Command::new(node)
-        .arg(&fixture)
-        .arg(bridge.extension())
-        .arg("serve")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn node");
+    let _child = ChildGuard(
+        std::process::Command::new(node)
+            .arg(&fixture)
+            .arg(bridge.extension())
+            .arg("serve")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn node"),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !bridge.discovery().exists() && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -68,6 +81,7 @@ async fn the_rust_client_talks_to_the_generated_extension() {
         discovery_poll: Duration::from_millis(20),
         event_reconnect: Duration::from_millis(100),
         event_discovery: Duration::from_millis(500),
+        event_headers: Duration::from_millis(500),
     };
     let client = std::sync::Arc::new(
         PiControlClient::new(bridge.discovery().to_path_buf()).with_timeouts(timeouts),
@@ -100,6 +114,4 @@ async fn the_rust_client_talks_to_the_generated_extension() {
     );
     client.close();
     let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
-    let _ = child.kill();
-    let _ = child.wait();
 }

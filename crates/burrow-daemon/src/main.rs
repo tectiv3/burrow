@@ -406,6 +406,13 @@ enum Subcommand {
         #[command(flatten)]
         find: FindArgs,
     },
+    /// Inspect, edit or launch under the macOS Seatbelt sandbox policy in
+    /// `$XDG_CONFIG_HOME/paseo/sandbox.json`. `sandbox exec` is the only
+    /// entry point that launches the daemon sandboxed.
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxAction,
+    },
     /// Print the pin clients know this Burrow by over TLS, to go in its
     /// address: wss://<host>:<port>?pin=<pin>. It is public, but take it
     /// from here and not from the network, or it proves nothing.
@@ -444,6 +451,25 @@ enum Subcommand {
         #[arg(long)]
         home: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum SandboxAction {
+    /// Build the Seatbelt profile and exec the daemon under
+    /// `/usr/bin/sandbox-exec -p <profile> <this program> <args>`.
+    Exec {
+        /// Arguments passed to the daemon, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Print the sandbox policy and what the daemon runs under.
+    Show {
+        /// Print the details as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Edit sandbox.json in $EDITOR; applies on the next stop and start.
+    Edit,
 }
 
 /// Shared arguments for `burrow search` and `burrow ask`.
@@ -702,7 +728,10 @@ async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path
         Subcommand::Archive { target, .. } => ("archive", target),
         Subcommand::Search { find, .. } => ("search", &find.target),
         Subcommand::Ask { find } => ("ask", &find.target),
-        Subcommand::Pin | Subcommand::ImportPaseo { .. } | Subcommand::McpBridge { .. } => {
+        Subcommand::Pin
+        | Subcommand::Sandbox { .. }
+        | Subcommand::ImportPaseo { .. }
+        | Subcommand::McpBridge { .. } => {
             unreachable!("not a command that talks to a running Burrow")
         }
     };
@@ -1114,6 +1143,266 @@ async fn run_find(
     }
 }
 
+struct DaemonPathArgs {
+    home: Option<PathBuf>,
+    worktrees_root: Option<PathBuf>,
+}
+
+/// The daemon's own `--home` and `--worktrees-root`, after `--`: the
+/// launcher must grant the same directories the daemon will write.
+fn trailing_daemon_paths(args: &[std::ffi::OsString]) -> DaemonPathArgs {
+    let mut parsed = DaemonPathArgs {
+        home: None,
+        worktrees_root: None,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy();
+        if arg == "--home" {
+            if let Some(value) = args.get(index + 1) {
+                parsed.home = Some(PathBuf::from(value));
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--home=") {
+            parsed.home = Some(PathBuf::from(value));
+        } else if arg == "--worktrees-root" {
+            if let Some(value) = args.get(index + 1) {
+                parsed.worktrees_root = Some(PathBuf::from(value));
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--worktrees-root=") {
+            parsed.worktrees_root = Some(PathBuf::from(value));
+        }
+        index += 1;
+    }
+    parsed
+}
+
+/// `burrow sandbox`: local commands that do not talk to a running daemon.
+fn run_sandbox(
+    action: &SandboxAction,
+    top_home: Option<&Path>,
+    top_worktrees_root: Option<&Path>,
+) -> anyhow::Result<()> {
+    match action {
+        SandboxAction::Exec { args } => {
+            let env = burrow_daemon::sandbox::env_map();
+            let paseo_home = paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
+            let current_exe = std::env::current_exe().context("finding this program")?;
+            let trailing = trailing_daemon_paths(args);
+            let mut child_args = args.clone();
+            if trailing.home.is_none()
+                && let Some(home) = top_home
+            {
+                child_args.insert(0, home.as_os_str().to_os_string());
+                child_args.insert(0, "--home".into());
+            }
+            if trailing.worktrees_root.is_none()
+                && let Some(root) = top_worktrees_root
+            {
+                child_args.insert(0, root.as_os_str().to_os_string());
+                child_args.insert(0, "--worktrees-root".into());
+            }
+            let burrow_home = trailing
+                .home
+                .or_else(|| top_home.map(Path::to_path_buf))
+                .or_else(home::default_home);
+            let worktrees_root = trailing
+                .worktrees_root
+                .or_else(|| top_worktrees_root.map(Path::to_path_buf));
+            let launch = burrow_daemon::sandbox::launch::prepare_sandbox_launch(
+                burrow_daemon::sandbox::launch::PrepareSandboxLaunchInput {
+                    paseo_home,
+                    command: current_exe.clone(),
+                    args: child_args.clone(),
+                    env: env.clone(),
+                    platform: None,
+                    sandbox_exec: None,
+                    home: None,
+                    burrow_home,
+                    worktrees_root,
+                },
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let (program, program_args, child_env) = match launch {
+                Some(launch) => {
+                    for warning in &launch.warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    (launch.command, launch.args, launch.env)
+                }
+                None => {
+                    let stripped = burrow_daemon::sandbox::config::strip_sandbox_env(&env);
+                    (current_exe, child_args, stripped)
+                }
+            };
+            exec_process(&program, &program_args, &child_env)
+        }
+        SandboxAction::Show { json } => {
+            let env = burrow_daemon::sandbox::env_map();
+            let home = burrow_daemon::sandbox::user_home_from(&env);
+            let home_text = home.to_string_lossy().into_owned();
+            let file = burrow_daemon::sandbox::config::sandbox_config_path(&env, &home_text);
+            let file_text = file.to_string_lossy().into_owned();
+            let (text, exists) = match std::fs::read_to_string(&file) {
+                Ok(text) => (Some(text), true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, false),
+                Err(_) => (None, true),
+            };
+            let burrow_home = top_home.map(Path::to_path_buf).or_else(home::existing_home);
+            let paseo_home = paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
+            let instance = burrow_home
+                .as_deref()
+                .and_then(paseo_lock::live_burrow_lock)
+                .or_else(|| paseo_lock::live_paseo_lock(&paseo_home));
+            let state = instance.as_ref().and_then(|lock| lock.sandbox.as_ref());
+            let status =
+                burrow_daemon::sandbox::status::describe_sandbox_status(state, &env, &home_text);
+            let config_value = text
+                .as_ref()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
+            if *json {
+                let mut data = json!({
+                    "file": file_text,
+                    "exists": exists,
+                    "running": status.running,
+                    "configured": status.configured,
+                    "config": config_value,
+                });
+                if status.restart_required {
+                    data["note"] = burrow_daemon::sandbox::SANDBOX_RESTART_HINT.into();
+                }
+                println!("{}", serde_json::to_string_pretty(&data)?);
+                return Ok(());
+            }
+            let mut lines = vec![
+                format!(
+                    "file: {file_text}{}",
+                    if exists {
+                        ""
+                    } else {
+                        " (missing: the sandbox is off)"
+                    }
+                ),
+                format!("running: {}", status.running),
+                format!("configured: {}", status.configured),
+            ];
+            if status.restart_required {
+                lines.push(format!(
+                    "note: {}",
+                    burrow_daemon::sandbox::SANDBOX_RESTART_HINT
+                ));
+            }
+            if let Some(text) = &text {
+                lines.push(String::new());
+                lines.push(text.trim_end().to_string());
+            }
+            println!("{}", lines.join("\n"));
+            Ok(())
+        }
+        SandboxAction::Edit => edit_sandbox(),
+    }
+}
+
+fn edit_sandbox() -> anyhow::Result<()> {
+    let active_sandbox = std::env::var_os("PASEO_SANDBOX").is_some_and(|value| !value.is_empty());
+    if active_sandbox {
+        return Err(anyhow::anyhow!(
+            "{}: sandbox.json cannot be edited from inside the sandbox. Run this from a shell outside Paseo.",
+            burrow_daemon::sandbox::config::EDIT_FROM_SANDBOX
+        ));
+    }
+    let env = burrow_daemon::sandbox::env_map();
+    let home = burrow_daemon::sandbox::user_home_from(&env);
+    let home_text = home.to_string_lossy().into_owned();
+    let file = burrow_daemon::sandbox::config::sandbox_config_path(&env, &home_text);
+    let file_text = file.to_string_lossy().into_owned();
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let template = "{\n  \"enabled\": false,\n  \"write\": [\n    \"~/code\",\n    \"~/Downloads\"\n  ],\n  \"read\": [\n    \"~/.gitconfig\",\n    \"~/.config/git\"\n  ],\n  \"deny\": [],\n  \"allowKeychain\": true\n}\n";
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+    {
+        Ok(mut created) => {
+            use std::io::Write;
+            created
+                .write_all(template.as_bytes())
+                .with_context(|| format!("writing {file_text}"))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).with_context(|| format!("creating {file_text}")),
+    }
+    let editor = ["VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|name| {
+            env.get(*name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "vi".into());
+    #[cfg(unix)]
+    let status = {
+        let quoted = format!("'{}'", file_text.replace('\'', "'\\''"));
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} {quoted}"))
+            .status()
+            .with_context(|| format!("running {editor}"))?
+    };
+    #[cfg(not(unix))]
+    let status = std::process::Command::new(&editor)
+        .arg(&file)
+        .status()
+        .with_context(|| format!("running {editor}"))?;
+    if !status.success() {
+        let code = status.code().unwrap_or(1);
+        return Err(anyhow::anyhow!(
+            "{}: {editor} exited with {code}",
+            burrow_daemon::sandbox::config::EDITOR_FAILED
+        ));
+    }
+    let config = burrow_daemon::sandbox::config::read_sandbox_config(&file)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    println!(
+        "Saved {file_text} (enabled: {}). Run `paseo daemon stop` then `paseo daemon start` to apply.",
+        config.enabled
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn exec_process(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    env: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let error = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .exec();
+    Err(anyhow::anyhow!("starting {}: {error}", program.display()))
+}
+
+#[cfg(not(unix))]
+fn exec_process(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    env: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .status()?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -1136,9 +1425,13 @@ async fn main() -> anyhow::Result<()> {
             .await?
             .context("bridging the agent tools");
     }
+    if let Some(Subcommand::Sandbox { action }) = &args.command {
+        return run_sandbox(action, args.home.as_deref(), args.worktrees_root.as_deref());
+    }
     // The commands that talk to a running Burrow print only what they say.
     match args.command {
         None | Some(Subcommand::ImportPaseo { .. }) | Some(Subcommand::McpBridge { .. }) => {}
+        Some(Subcommand::Sandbox { .. }) => unreachable!("sandbox handled above"),
         Some(Subcommand::Pin) => {
             let home = (args.home.clone().or_else(home::existing_home))
                 .context("no state directory; pass --home")?;
@@ -1184,6 +1477,17 @@ async fn main() -> anyhow::Result<()> {
         let codex = (!args.no_codex)
             .then(|| (args.codex_bin.clone()).unwrap_or_else(|| PathBuf::from("codex")));
         return import_paseo(from, home.or(args.home), codex, dry_run);
+    }
+    let sandbox_env = burrow_daemon::sandbox::env_map();
+    burrow_daemon::sandbox::check_direct_invocation(&sandbox_env, &user_home())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let sandbox_state = burrow_daemon::sandbox::state::read_sandbox_state();
+    if sandbox_state.is_seatbelt() {
+        let hash = sandbox_state.hash.as_deref().unwrap_or("unknown");
+        tracing::info!(
+            sandbox_hash = hash,
+            "daemon sandboxed (seatbelt, {hash}); agent-level sandboxes disabled"
+        );
     }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -1313,11 +1617,28 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drops a `sandbox exec --` wrapper if the process kept the launcher's argv:
+/// the daemon itself only ever receives the arguments after `--`.
+fn daemon_restart_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|arg| arg == "sandbox")
+        && args.get(1).is_some_and(|arg| arg == "exec")
+    {
+        if let Some(at) = args.iter().position(|arg| arg == "--") {
+            return args.into_iter().skip(at + 1).collect();
+        }
+        return args.into_iter().skip(2).collect();
+    }
+    args
+}
+
 /// Starts this program again in this process, with the arguments and
 /// environment it was started with, so whatever runs it as a service (systemd,
-/// launchd, an init script) still sees the same process. A program replaced
-/// by an upgrade while it ran is started as the new one. Returns only on
-/// failure.
+/// launchd, an init script) still sees the same process and, when sandboxed,
+/// stays inside the same Seatbelt profile. A program replaced by an upgrade
+/// while it ran is started as the new one. Returns only on failure.
 #[cfg(unix)]
 fn start_again() -> anyhow::Error {
     use std::os::unix::process::CommandExt as _;
@@ -1328,10 +1649,21 @@ fn start_again() -> anyhow::Error {
         },
         Err(error) => return anyhow::anyhow!("restarting: cannot find this program: {error}"),
     };
-    tracing::info!(program = %program.display(), "starting again");
-    let error = std::process::Command::new(&program)
-        .args(std::env::args_os().skip(1))
-        .exec();
+    let args = daemon_restart_args(std::env::args_os().skip(1));
+    let sandboxed = burrow_daemon::sandbox::state::read_sandbox_state().is_seatbelt();
+    tracing::info!(program = %program.display(), sandboxed, "starting again");
+    let mut command = std::process::Command::new(&program);
+    if sandboxed {
+        // Seatbelt cannot nest, and exec keeps this process's sandbox profile
+        // and claim environment; re-entering the launcher would run
+        // sandbox-exec inside Seatbelt, which fails with EPERM.
+        command.args(&args);
+    } else {
+        // Re-enter the launcher so a sandbox.json change takes effect; when
+        // the sandbox is still off it strips claims and execs us directly.
+        command.arg("sandbox").arg("exec").arg("--").args(&args);
+    }
+    let error = command.exec();
     anyhow::anyhow!("restarting {}: {error}", program.display())
 }
 
@@ -1513,4 +1845,29 @@ async fn stopped() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_daemon_paths_reads_home_and_worktrees_root_after_the_separator() {
+        let args: Vec<std::ffi::OsString> = [
+            "--listen",
+            "127.0.0.1:0",
+            "--home",
+            "/tmp/burrow-home",
+            "--worktrees-root=/Volumes/worktrees",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let parsed = trailing_daemon_paths(&args);
+        assert_eq!(parsed.home.as_deref(), Some(Path::new("/tmp/burrow-home")));
+        assert_eq!(
+            parsed.worktrees_root.as_deref(),
+            Some(Path::new("/Volumes/worktrees"))
+        );
+    }
 }

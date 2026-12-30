@@ -277,6 +277,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "http",
+ "httpdate",
  "hyper",
  "hyper-util",
  "jiff 0.2.46",
@@ -294,6 +295,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "ureq",
  "uuid",
 ]
@@ -310,6 +312,7 @@ dependencies = [
 name = "burrow-provider"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
@@ -346,6 +349,7 @@ dependencies = [
  "burrow-provider",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "uuid",
@@ -371,6 +375,7 @@ dependencies = [
  "base64 0.22.1",
  "burrow-provider",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "uuid",

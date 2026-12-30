@@ -62,7 +62,16 @@ install -m 0755 "burrow-$version-$target/burrow" ~/burrow/
 ~/burrow/burrow --version      # burrow <version> (<commit>)
 ```
 
-From a source checkout, install `target/release/burrow` the same way.
+On macOS the release archive carries `paseo-ps` beside `burrow`; install it in the same folder:
+
+```sh
+install -m 0755 "burrow-$version-$target/paseo-ps" ~/burrow/
+```
+
+The sandbox launcher needs it to answer `ps` inside the sandbox. `packaging/burrow/upgrade-macos.sh`
+stages and replaces `paseo-ps` with the binary, and the Nix package installs both in `bin/`. From a
+source checkout, `cargo build --release -p burrow-daemon` builds `burrow` and, on macOS, `paseo-ps`
+beside it (`target/release/`; `target/<target>/release/` with `--target`).
 
 Burrow offers each agent it finds: `claude`, `codex`, `pi`, `agy` and `cursor-agent` on PATH,
 or the binaries `--claude-bin`, `--codex-bin`, `--pi-bin`, `--agy-bin` and `--cursor-bin` name.
@@ -255,7 +264,8 @@ variants of the unit; install either as `~/.config/systemd/user/burrow.service`.
   `ANTHROPIC_BASE_URL` for a local proxy, and API keys from `~/.config/burrow/env`
   (`KEY=value` lines, `chmod 600`). Use it where the shell setup should not run in a service.
 
-Both listen on `0.0.0.0:6797`; change that to `127.0.0.1` or to Paseo's port as needed. Both set
+Both listen on `0.0.0.0:6797` and launch through `burrow sandbox exec -- --listen …`; change that
+to `127.0.0.1` or to Paseo's port as needed. Both set
 `OOMPolicy=continue`: the agents' CLIs, and whatever they run, are in Burrow's unit, so without it
 one process the kernel kills for using too much memory stops Burrow and every agent on the host.
 A unit from an earlier release wants the same line under `[Service]`.
@@ -270,6 +280,53 @@ journalctl --user -u burrow -f
 ```
 
 On SIGTERM, which `systemctl stop` sends, Burrow stops its agents and flushes its state.
+
+### macOS Seatbelt sandbox
+
+macOS only. Off by default; enable it in `$XDG_CONFIG_HOME/paseo/sandbox.json`
+(default `~/.config/paseo/sandbox.json`):
+
+```json
+{
+  "enabled": true,
+  "write": ["~/code"],
+  "read": ["~/.gitconfig", "~/.config/git"],
+  "deny": [],
+  "allowKeychain": true
+}
+```
+
+`burrow sandbox show` prints the policy and what the running daemon uses; `burrow sandbox edit`
+opens it in `$EDITOR`. Start the daemon through `burrow sandbox exec -- --listen …`, which builds the
+`/usr/bin/sandbox-exec -p <profile> <burrow> <daemon args>` launch and installs the `ps` helper at
+`$PASEO_HOME/bin/ps` (default `~/.paseo/bin/ps`) ahead of `PATH`. Burrow grants its own state
+directory (`--home`, `$BURROW_HOME`, else `~/.burrow`) and worktrees root (`--worktrees-root`, else
+`<home>/worktrees`) read-write, alongside `$PASEO_HOME` and provider state directories. A directly launched daemon
+(`burrow --listen …`) refuses to start when the config enables the sandbox, naming `burrow sandbox
+exec`; units and launchd plists in `packaging/burrow/` already use it. A broken or unreadable
+config, an unsafe config placement or a profile rejected by `sandbox-exec` is a hard error, never
+a silent unsandboxed start; on Linux an enabled config fails with `SANDBOX_UNAVAILABLE`. Enabling
+the sandbox with a direct-invocation unit makes the daemon refuse to start.
+
+Under the sandbox the daemon starts Claude with its own sandbox disabled (`--settings`
+`{"sandbox":{"enabled":false}}`) and Codex with `sandbox_mode="danger-full-access"` in argv and
+thread/turn requests; Codex's `read-only` mode is refused with an error at creation and on a mode
+change. Custom provider binaries (`--claude-bin`, `--codex-bin`, and the other `--*-bin` flags) under
+`$HOME` are not granted automatically: add their path to `read` in `sandbox.json`. A provider binary
+inside a writable directory is ignored with a warning. `restart_server_request` re-execs the daemon
+in place (same pid); when it runs under Seatbelt the existing profile stays applied, so a changed
+`sandbox.json` still needs `paseo daemon stop` then `paseo daemon start` (or a service restart),
+while a restart from an unsandboxed daemon goes back through `burrow sandbox exec` and applies an
+enabled sandbox. `daemon.get_status.sandbox` reports the running mode, hash, config and
+`restartRequired`. The `sandboxStatus` feature gate is advertised.
+
+`PASEO_SANDBOX`, `PASEO_SANDBOX_HASH` and `PASEO_PS_HELPER` are advisory claims set only by
+`burrow sandbox exec`; do not set them by hand. Setting `PASEO_SANDBOX=seatbelt` on an unsandboxed
+process does not put it in Seatbelt: it bypasses the direct-invocation guard (so a daemon can start
+unsandboxed with an enabled `sandbox.json`), disables Claude's own sandbox
+(`--settings '{"sandbox":{"enabled":false}}'`), forces Codex to `sandbox_mode="danger-full-access"`
+(and refuses its `read-only` mode), and selects `PASEO_PS_HELPER` for process-table queries. The
+pid lock is writable by agents, so its `sandbox` field is advisory status only.
 
 ### macOS (launchd)
 
@@ -453,10 +510,12 @@ bash packaging/burrow/upgrade-macos.sh "burrow-$version-macos-universal/burrow"
 tail -f ~/burrow/upgrade.log
 ```
 
-It hands the work to a one-off launchd job in your login session and returns. The job waits until
-no agent is mid-turn (up to 30 minutes), stops Burrow, keeps the old binary as `burrow.prev`,
-installs and signs the new one, starts Burrow and checks it listens, or puts `burrow.prev` back if
-it does not within 90 seconds (`BURROW_LISTEN_WAIT_SECONDS`; the log says how long it took). It
+The release archive carries `paseo-ps` beside `burrow`, and the script stages, installs and rolls
+back both. It hands the work to a one-off launchd job in your login session and returns. The job
+waits until no agent is mid-turn (up to 30 minutes), stops Burrow, keeps the old binary as
+`burrow.prev` and helper as `paseo-ps.prev`, installs and signs the new binary, starts Burrow and
+checks it listens, or puts both `.prev` files back if it does not within 90 seconds
+(`BURROW_LISTEN_WAIT_SECONDS`; the log says how long it took). It
 signs from the login session because `codesign` over SSH usually cannot open the keychain.
 `BURROW_SIGN_IDENTITY` overrides the file, and `BURROW_DIR` and `BURROW_HOME` the binary's and the
 state folder.
@@ -466,6 +525,8 @@ state folder.
 ```sh
 systemctl --user stop burrow
 mv ~/burrow/burrow.prev ~/burrow/burrow
+# on macOS, with the previous helper too:
+# mv ~/burrow/paseo-ps.prev ~/burrow/paseo-ps
 # only if the state from before the upgrade should come back too:
 # mv ~/.burrow ~/.burrow.new && mv ~/.burrow.prev ~/.burrow
 systemctl --user start burrow

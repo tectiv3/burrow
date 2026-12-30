@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod history;
 pub mod probe;
 pub mod process;
+pub mod rate_limit;
 pub mod session;
 pub mod tools;
 
@@ -245,6 +246,26 @@ pub fn arguments(
     settings: &Settings,
     mcp_config: Option<&Path>,
 ) -> Vec<String> {
+    arguments_with_sandbox(
+        resume,
+        settings,
+        mcp_config,
+        burrow_provider::sandbox::is_seatbelt_sandboxed(),
+    )
+}
+
+/// The launch flags, with the daemon sandbox state explicit so tests can cover
+/// both modes without touching the process environment. Under the daemon
+/// sandbox Claude's own Seatbelt sandbox is turned off in flag settings:
+/// Seatbelt cannot nest, so every Bash command would fail with
+/// `sandbox_apply: Operation not permitted`. Flag settings outrank user,
+/// project and local settings files.
+pub fn arguments_with_sandbox(
+    resume: Option<&str>,
+    settings: &Settings,
+    mcp_config: Option<&Path>,
+    sandboxed: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "--output-format",
         "stream-json",
@@ -293,6 +314,12 @@ pub fn arguments(
     }
     if let Some(path) = mcp_config {
         args.extend(["--mcp-config".into(), path.display().to_string()]);
+    }
+    if sandboxed {
+        args.extend([
+            "--settings".into(),
+            json!({"sandbox": {"enabled": false}}).to_string(),
+        ]);
     }
     if let Some(resume) = resume {
         args.push(format!("--resume={resume}"));
@@ -764,6 +791,24 @@ mod tests {
             arguments(None, &plan, None)
                 .join(" ")
                 .contains("--permission-mode plan")
+        );
+    }
+
+    #[test]
+    fn sandbox_disables_claudes_own_sandbox_in_flag_settings() {
+        let settings = Settings::default();
+        let outside = arguments_with_sandbox(None, &settings, None, false);
+        assert!(!outside.iter().any(|a| a == "--settings"), "{outside:?}");
+        let inside = arguments_with_sandbox(None, &settings, None, true);
+        let at = inside
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("flag settings");
+        let value: Value = serde_json::from_str(&inside[at + 1]).unwrap();
+        assert_eq!(value, json!({"sandbox": {"enabled": false}}));
+        assert!(
+            arguments_with_sandbox(Some("abc"), &settings, None, true)
+                .ends_with(&["--resume=abc".into()])
         );
     }
 }

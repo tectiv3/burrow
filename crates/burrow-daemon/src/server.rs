@@ -48,6 +48,7 @@ impl Running {
 /// runs.
 pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
     burrow_provider_pi::bridge::cleanup_stale_bridge_dirs();
+    crate::working_checkout::restore_on_start(&daemon).await;
     let identity = burrow_tls::Identity::kept_in(daemon.config.home.as_deref())?;
     let pin = identity.pin();
     let tls = Arc::new(burrow_tls::Server::new(identity)?);

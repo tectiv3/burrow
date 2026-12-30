@@ -202,6 +202,9 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
     let settings = Settings {
         cwd: CWD.into(),
         mode: Some("auto".into()),
+        // Fixtures recorded an unsandboxed session; keep an inherited
+        // PASEO_SANDBOX out of the expected frames.
+        sandboxed: false,
         ..Settings::default()
     };
     let catalog = Arc::new(Mutex::new(Catalog::default()));
@@ -358,6 +361,26 @@ fn permissions(events: &[ProviderEvent]) -> Vec<(String, Value)> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn rate_limit_notifications_observe_usage() {
+    let events = play(include_str!("fixtures/rate_limits.jsonl"), None).await;
+    let observed = events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::UsageObserved {
+                source_id,
+                observation,
+            } if source_id == "codex" => Some(observation.clone()),
+            _ => None,
+        })
+        .expect("a usage observation");
+    assert_eq!(observed["planLabel"], "pro");
+    assert_eq!(observed["windows"][0]["id"], "five_hour");
+    assert_eq!(observed["windows"][0]["usedPct"], 41);
+    assert_eq!(observed["balances"][0]["id"], "credits");
+    assert_eq!(observed["balances"][0]["remaining"], 19.5);
 }
 
 #[tokio::test]
@@ -901,6 +924,7 @@ async fn play_recorded(trace: &str, resume: Option<&str>, first_turn: u64) -> Ve
         thinking: Some("low".into()),
         system_prompt: None,
         mcp_servers: Vec::new(),
+        sandboxed: false,
     };
     let catalog = Arc::new(Mutex::new(Catalog::default()));
     let session = Session::new(

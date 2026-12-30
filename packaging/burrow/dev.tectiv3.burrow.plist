@@ -23,10 +23,13 @@
          ~/.zprofile and ~/.zshrc set. 127.0.0.1: bind wider only with a
          password (password-file) or on a locked-down network. To be
          reached over a VPN as well, give the listen flag a second time
-         with the VPN's address; it is bound once the VPN is up. -->
+         with the VPN's address; it is bound once the VPN is up.
+         It launches through `burrow sandbox exec`; enabling
+         $XDG_CONFIG_HOME/paseo/sandbox.json with a direct `burrow --listen`
+         unit makes the daemon refuse to start. -->
     <string>/bin/zsh</string>
     <string>-lic</string>
-    <string>exec /Users/user/burrow/burrow --listen 127.0.0.1:6797</string>
+    <string>exec /Users/user/burrow/burrow sandbox exec -- --listen 127.0.0.1:6797</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

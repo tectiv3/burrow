@@ -90,6 +90,7 @@ pub fn demo(daemon: &Daemon) -> String {
             pinned_at: None,
             labels: Vec::new(),
             git: None,
+            worktree_stat: None,
             background: false,
             base_branch: None,
             archived_at: None,

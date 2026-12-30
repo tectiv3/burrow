@@ -91,10 +91,15 @@ fn end(leader: u32) {
     });
 }
 
-/// Every process descended from `root`, from `ps`.
+/// Every process descended from `root`, from the process table helper (or
+/// `ps` outside the sandbox).
 #[cfg(unix)]
 fn descendants(root: u32) -> Vec<u32> {
-    let Ok(output) = std::process::Command::new("ps")
+    let program = match crate::sandbox::process_table_command() {
+        Ok(program) => program,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(output) = std::process::Command::new(program)
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -142,7 +147,10 @@ mod tests {
 
     /// Running, and not a zombie waiting to be reaped.
     fn alive(pid: &str) -> bool {
-        std::process::Command::new("ps")
+        let Ok(program) = crate::sandbox::process_table_command() else {
+            return false;
+        };
+        std::process::Command::new(program)
             .args(["-o", "stat=", "-p", pid])
             .output()
             .is_ok_and(|out| {

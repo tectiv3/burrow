@@ -37,3 +37,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ureq = "3"
 uuid = { version = "1.26.1", features = ["v4"] }
+
+# Keep local dev/test artifacts small enough for parallel worktrees.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

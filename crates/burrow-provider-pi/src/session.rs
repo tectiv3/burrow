@@ -31,6 +31,7 @@ use crate::catalog;
 use crate::control::PiControlClient;
 use crate::history;
 use crate::process::Output;
+use crate::subagents::Tracker;
 use crate::tools::{self, Call};
 
 /// One session's generated bridge extension and its control client.
@@ -141,6 +142,8 @@ pub struct Session<L: Launcher> {
     model: Option<Value>,
     /// The generated control extension, when this session has one.
     bridge: Option<Bridge>,
+    /// Child runs the subagent extension started in this session.
+    subagents: Tracker,
 }
 
 impl<L: Launcher> Session<L> {
@@ -150,6 +153,7 @@ impl<L: Launcher> Session<L> {
         resume: Option<String>,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Self {
+        let subagents = Tracker::new(events.clone());
         Self {
             launcher,
             settings,
@@ -171,6 +175,7 @@ impl<L: Launcher> Session<L> {
             dialogs: HashMap::new(),
             model: None,
             bridge: None,
+            subagents,
         }
     }
 
@@ -572,6 +577,7 @@ impl<L: Launcher> Session<L> {
             }
             "message_update" => self.on_update(&message),
             "message_end" => self.on_message_end(&message["message"]),
+            "entry_appended" => self.on_entry_appended(&message["entry"]),
             "tool_execution_start" => {
                 let call_id = message["toolCallId"]
                     .as_str()
@@ -610,6 +616,17 @@ impl<L: Launcher> Session<L> {
                     tools::item(call_id, &call, "completed", &result, Value::Null)
                 };
                 self.item(item);
+                let tool_name = message["toolName"]
+                    .as_str()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&call.name);
+                self.subagents.on_tool_end(
+                    call_id,
+                    tool_name,
+                    &call.args,
+                    &message["result"],
+                    message["isError"] == true,
+                );
             }
             kind @ ("compaction_start" | "compaction_end") => {
                 let trigger = if message["reason"] == "manual" {
@@ -692,6 +709,14 @@ impl<L: Launcher> Session<L> {
             Some("assistant") => self.assistant_message = None,
             Some("custom") => {
                 let text = history::user_text(&message["content"]);
+                let custom_type = message["customType"].as_str().unwrap_or_default();
+                if custom_type == "subagent-notify" {
+                    let details = message
+                        .get("details")
+                        .or_else(|| message.get("data"))
+                        .unwrap_or(&Value::Null);
+                    self.subagents.on_notice(custom_type, details, &text, None);
+                }
                 if message["display"] != false && !text.is_empty() {
                     let call_id = format!("pi-custom-{}", uuid::Uuid::new_v4());
                     self.item(history::custom_message(message, &text, &call_id));
@@ -708,6 +733,25 @@ impl<L: Launcher> Session<L> {
             }
             _ => {}
         }
+    }
+
+    fn on_entry_appended(&mut self, entry: &Value) {
+        let custom_type = entry["customType"].as_str().unwrap_or_default();
+        if custom_type != "subagent-notify" {
+            return;
+        }
+        let (details, content) = if entry["type"] == "custom_message" {
+            (
+                entry.get("details").unwrap_or(&Value::Null),
+                &entry["content"],
+            )
+        } else {
+            (&entry["data"], &entry["data"]["content"])
+        };
+        let text = history::user_text(content);
+        let timestamp = entry["timestamp"].as_str().map(str::to_string);
+        self.subagents
+            .on_notice(custom_type, details, &text, timestamp);
     }
 
     fn on_dialog(&mut self, message: &Value) {

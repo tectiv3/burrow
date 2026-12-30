@@ -22,6 +22,7 @@ pub mod echo;
 pub mod group;
 pub mod owner_only;
 pub mod process;
+pub mod sandbox;
 pub mod session_bus;
 
 use std::future::Future;
@@ -301,6 +302,41 @@ pub trait SessionControl: Send + Sync + std::fmt::Debug {
     fn steer_clear(&self) -> ControlFuture<'_, Result<bool, String>>;
 }
 
+/// A sticky provider-subagent field: `None` leaves the stored value, `Some(None)`
+/// clears it, `Some(Some(value))` sets it.
+pub type Sticky<T> = Option<Option<T>>;
+
+/// One provider subagent upsert. Omitted fields preserve the stored row;
+/// explicit `None` clears it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubagentUpsert {
+    pub id: String,
+    pub provider: String,
+    pub title: Sticky<String>,
+    pub description: Sticky<String>,
+    pub status: Option<SubagentStatus>,
+    pub tool_call_id: Sticky<String>,
+    pub cwd: Sticky<String>,
+    pub subtitle: Sticky<String>,
+    pub parent_subagent_id: Sticky<String>,
+    pub control_id: Sticky<String>,
+    pub capabilities: Sticky<Vec<String>>,
+    pub timestamp: Option<String>,
+}
+
+/// Provider-subagent traffic inside a provider session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubagentEvent {
+    Upsert(SubagentUpsert),
+    Timeline {
+        id: String,
+        item: serde_json::Value,
+        timestamp: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     /// The provider bound its own session id (resumable later).
@@ -363,6 +399,19 @@ pub enum ProviderEvent {
     /// `usage_updated`). Codex sends it, and ACP agents for `usage_update`;
     /// other providers need not.
     UsageUpdated { usage: Value },
+    /// A live rate-limit observation (`{windows, balances?, planLabel?}` in the
+    /// canonical usage vocabulary), merged into cached reports without a fetch.
+    UsageObserved {
+        source_id: String,
+        observation: Value,
+    },
+
+    /// A provider subagent's descriptor or timeline changed.
+    Subagent { event: SubagentEvent },
+    /// A tracked steer the provider released to its CLI.
+    SteerReleased { id: String },
+    /// A user entry the provider stored after taking a steer.
+    SubmittedUserEntry { entry: Value },
     /// The provider's own `AgentRuntimeInfo` (`provider`, `sessionId`,
     /// `model`, `thinkingOptionId`, `modeId`, `extra`), replacing what the
     /// daemon derived. A `thinkingOptionId` in it becomes the agent's
@@ -621,6 +670,11 @@ pub trait Provider: Send + Sync {
     fn info(&self) -> ProviderInfo;
     /// Starts a session. Must be called inside a tokio runtime.
     fn start(&self, spec: SessionSpec) -> Result<Session, ProviderError>;
+    /// Whether this provider can run `mode` here, and why not when it
+    /// cannot. Refused before a session is created or its mode changed.
+    fn validate_mode(&self, _mode: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The conversation of a provider session, from the provider's own
     /// records (Claude's transcript files). Used when Burrow has no
     /// timeline of its own for a session it resumes.

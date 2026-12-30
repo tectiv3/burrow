@@ -6,13 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use burrow_daemon::client::Client;
-use burrow_daemon::provider_subagents::SubagentControlTarget;
 use burrow_daemon::{Config, Daemon, Running, start};
 use burrow_provider::echo::EchoProvider;
 use burrow_provider::{
     Capabilities, ControlFuture, Image, Provider, ProviderError, ProviderInfo, Session,
     SessionControl, SessionSpec, SubagentControlAction, SubagentControlEntry,
-    SubagentControlOutcome, SubagentStatus,
+    SubagentControlOutcome, SubagentEvent, SubagentStatus, SubagentUpsert,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -185,15 +184,18 @@ impl Harness {
         created["agent"]["id"].as_str().unwrap().to_string()
     }
 
-    fn target(&self, parent: &str, subagent: &str, provider: &str, control_id: Option<&str>) {
-        self.daemon.subagent_control_targets.insert(
+    fn row(&self, parent: &str, subagent: &str, provider: &str, control_id: Option<&str>) {
+        burrow_daemon::subagents::apply_provider_event(
+            &self.daemon,
             parent,
-            subagent,
-            SubagentControlTarget {
+            SubagentEvent::Upsert(SubagentUpsert {
+                id: subagent.into(),
                 provider: provider.into(),
-                control_id: control_id.map(str::to_string),
-                status: Some(burrow_protocol::provider_subagents::ProviderSubagentStatus::Running),
-            },
+                status: Some(SubagentStatus::Running),
+                control_id: control_id.map(|id| Some(id.to_string())),
+                timestamp: Some("2026-01-01T00:00:00.000Z".into()),
+                ..SubagentUpsert::default()
+            }),
         );
     }
 
@@ -220,7 +222,7 @@ impl Harness {
 async fn control_success_carries_accepted_error_ok_and_live_capabilities() {
     let mut h = harness().await;
     let parent = h.create("control").await;
-    h.target(&parent, "sub-1", "control", Some("run-1"));
+    h.row(&parent, "sub-1", "control", Some("run-1"));
     h.control.set_outcome(SubagentControlOutcome::Ok {
         id: "run-1".into(),
         status: SubagentStatus::Canceled,
@@ -248,13 +250,30 @@ async fn control_success_carries_accepted_error_ok_and_live_capabilities() {
     );
     let updated = h
         .daemon
-        .subagent_control_targets
-        .get(&parent, "sub-1")
+        .read(|store| store.subagents.get(&parent, "sub-1"))
         .unwrap();
     assert_eq!(
         updated.status,
-        Some(burrow_protocol::provider_subagents::ProviderSubagentStatus::Canceled)
+        burrow_protocol::subagents::ProviderSubagentStatus::Canceled
     );
+    assert_eq!(
+        updated.capabilities,
+        Some(vec!["stop".to_string(), "background".to_string()])
+    );
+    assert!(updated.control_channel);
+    let listed = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+    assert_eq!(
+        listed["subagents"][0]["capabilities"],
+        json!(["stop", "background"])
+    );
+    assert_eq!(listed["subagents"][0]["controlChannel"], true);
 
     // A failed capability refresh keeps the provider's status and omits capabilities.
     h.control.set_list(Err("list failed".into()));
@@ -272,11 +291,217 @@ async fn control_success_carries_accepted_error_ok_and_live_capabilities() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_and_timeline_refresh_live_capabilities_and_clear_missing_rows() {
+    let mut h = harness().await;
+    let parent = h.create("control").await;
+    h.row(&parent, "sub-1", "control", Some("run-1"));
+    h.control.set_list(Ok(vec![SubagentControlEntry {
+        id: "run-1".into(),
+        status: SubagentStatus::Running,
+        capabilities: vec!["stop".into()],
+    }]));
+
+    let listed = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["subagents"][0]["capabilities"], json!(["stop"]));
+    assert_eq!(listed["subagents"][0]["controlChannel"], true);
+    let stored = h
+        .daemon
+        .read(|store| store.subagents.get(&parent, "sub-1"))
+        .unwrap();
+    assert_eq!(stored.capabilities, Some(vec!["stop".to_string()]));
+    assert!(stored.control_channel);
+
+    h.control.set_list(Ok(vec![SubagentControlEntry {
+        id: "run-1".into(),
+        status: SubagentStatus::Running,
+        capabilities: vec!["background".into()],
+    }]));
+    let timeline = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.timeline.get.request",
+                   "parentAgentId": parent, "subagentId": "sub-1"}),
+            WAIT,
+        )
+        .await
+        .expect("timeline");
+    assert_eq!(
+        timeline["descriptor"]["capabilities"],
+        json!(["background"])
+    );
+    assert_eq!(timeline["descriptor"]["controlChannel"], true);
+
+    // A successful listing that drops the run clears the stale offer.
+    h.control.set_list(Ok(Vec::new()));
+    let listed = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["subagents"][0]["capabilities"], json!([]));
+    assert_eq!(listed["subagents"][0]["controlChannel"], true);
+    let stored = h
+        .daemon
+        .read(|store| store.subagents.get(&parent, "sub-1"))
+        .unwrap();
+    assert_eq!(stored.capabilities, Some(Vec::new()));
+
+    // A failed listing keeps the last offer; a missing live channel clears it.
+    h.control.set_list(Ok(vec![SubagentControlEntry {
+        id: "run-1".into(),
+        status: SubagentStatus::Running,
+        capabilities: vec!["stop".into()],
+    }]));
+    let _ = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+    h.control.set_list(Err("list failed".into()));
+    let listed = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["subagents"][0]["capabilities"], json!(["stop"]));
+    assert_eq!(listed["subagents"][0]["controlChannel"], true);
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_control_with_missing_row_clears_capabilities() {
+    let mut h = harness().await;
+    let parent = h.create("control").await;
+    h.row(&parent, "sub-1", "control", Some("run-1"));
+    h.control.set_list(Ok(vec![SubagentControlEntry {
+        id: "run-1".into(),
+        status: SubagentStatus::Running,
+        capabilities: vec!["stop".into()],
+    }]));
+    let _ = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+
+    h.control.set_outcome(SubagentControlOutcome::Ok {
+        id: "run-1".into(),
+        status: SubagentStatus::Completed,
+    });
+    h.control.set_list(Ok(Vec::new()));
+    let reply = h.control(&parent, "sub-1", "stop").await;
+    assert_eq!(reply["accepted"], true);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["status"], "completed");
+    assert_eq!(reply["capabilities"], json!([]));
+    let stored = h
+        .daemon
+        .read(|store| store.subagents.get(&parent, "sub-1"))
+        .unwrap();
+    assert_eq!(stored.capabilities, Some(Vec::new()));
+    assert_eq!(
+        stored.status,
+        burrow_protocol::subagents::ProviderSubagentStatus::Completed
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_returning_to_running_clears_archived_at() {
+    let mut h = harness().await;
+    let parent = h.create("control").await;
+    burrow_daemon::subagents::apply_provider_event(
+        &h.daemon,
+        &parent,
+        SubagentEvent::Upsert(SubagentUpsert {
+            id: "done".into(),
+            provider: "control".into(),
+            status: Some(SubagentStatus::Completed),
+            control_id: Some(Some("run-1".into())),
+            timestamp: Some("2026-01-01T00:00:00.000Z".into()),
+            ..SubagentUpsert::default()
+        }),
+    );
+    let archived = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.archive.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("archive");
+    assert!(
+        archived["archived"][0]["archivedAt"].is_string(),
+        "{archived}"
+    );
+    assert!(
+        h.daemon
+            .read(|store| store.subagents.get(&parent, "done"))
+            .unwrap()
+            .archived_at
+            .is_some()
+    );
+
+    h.control.set_outcome(SubagentControlOutcome::Ok {
+        id: "run-1".into(),
+        status: SubagentStatus::Running,
+    });
+    h.control.set_list(Ok(vec![SubagentControlEntry {
+        id: "run-1".into(),
+        status: SubagentStatus::Running,
+        capabilities: vec!["stop".into()],
+    }]));
+    let reply = h.control(&parent, "done", "background").await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["status"], "running");
+    let stored = h
+        .daemon
+        .read(|store| store.subagents.get(&parent, "done"))
+        .unwrap();
+    assert_eq!(stored.archived_at, None);
+    assert_eq!(
+        stored.status,
+        burrow_protocol::subagents::ProviderSubagentStatus::Running
+    );
+    let listed = h
+        .client
+        .request(
+            json!({"type": "agent.provider_subagents.list.request", "parentAgentId": parent}),
+            WAIT,
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["subagents"][0]["id"], "done");
+    assert_eq!(listed["subagents"][0]["archivedAt"], Value::Null);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_refusal_codes_and_provider_refusals_use_the_shared_envelope() {
     let mut h = harness().await;
     let parent = h.create("control").await;
-    h.target(&parent, "sub-1", "control", Some("run-1"));
-    h.target(&parent, "no-id", "control", None);
+    h.row(&parent, "sub-1", "control", Some("run-1"));
+    h.row(&parent, "no-id", "control", None);
 
     let missing = h.control(&parent, "gone", "stop").await;
     assert_eq!(
@@ -344,7 +569,7 @@ async fn control_refusal_codes_and_provider_refusals_use_the_shared_envelope() {
 
     // A provider with no control handle.
     let plain = h.create("nocontrol").await;
-    h.target(&plain, "sub-1", "nocontrol", Some("run-1"));
+    h.row(&plain, "sub-1", "nocontrol", Some("run-1"));
     let no_channel = h.control(&plain, "sub-1", "stop").await;
     assert_eq!(no_channel["code"], "no_control_channel");
     assert_eq!(

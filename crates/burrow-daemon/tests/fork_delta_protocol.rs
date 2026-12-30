@@ -68,7 +68,7 @@ async fn request(ws: &mut Ws, id: &str, mut message: Value) -> Value {
 }
 
 #[tokio::test]
-async fn server_info_and_status_report_commit_without_new_features() {
+async fn server_info_and_status_report_commit_and_landed_features() {
     let running = daemon().await;
     let (mut ws, welcome) = connect(&running).await;
     let hello = &welcome["message"]["payload"];
@@ -80,6 +80,18 @@ async fn server_info_and_status_report_commit_without_new_features() {
                 "{flag} must not be advertised yet"
             );
         }
+    }
+    for flag in [
+        "sandboxStatus",
+        "usageSources",
+        "providerUsageList",
+        "usageReportUpdates",
+    ] {
+        assert_eq!(
+            hello["features"].get(flag),
+            Some(&Value::Bool(true)),
+            "{flag}"
+        );
     }
     assert_eq!(
         hello["features"].get("checkoutDiffAll"),
@@ -107,8 +119,12 @@ async fn server_info_and_status_report_commit_without_new_features() {
     .await;
     assert_eq!(status["type"], "daemon.get_status.response");
     assert_eq!(status["payload"]["commit"], env!("BURROW_COMMIT"));
-    assert_eq!(status["payload"]["sandbox"]["mode"], "off");
-    assert!(status["payload"]["sandbox"]["hash"].is_null());
+    let expected_mode = if std::env::var("PASEO_SANDBOX").as_deref() == Ok("seatbelt") {
+        "seatbelt"
+    } else {
+        "off"
+    };
+    assert_eq!(status["payload"]["sandbox"]["mode"], expected_mode);
     assert!(status["payload"]["sandbox"]["configFile"].is_string());
     assert!(status["payload"]["sandbox"]["restartRequired"].is_boolean());
     running.shutdown().await;
@@ -138,50 +154,11 @@ async fn track_steer_requires_a_message_id() {
 async fn new_request_kinds_are_unknown_schema_until_their_units_land() {
     let running = daemon().await;
     let (mut ws, _) = connect(&running).await;
-    let requests = [
-        (
-            "list",
-            json!({"type": "agent.provider_subagents.list.request",
-                   "parentAgentId": "p1"}),
-        ),
-        (
-            "archive",
-            json!({"type": "agent.provider_subagents.archive.request",
-                   "parentAgentId": "p1"}),
-        ),
-        (
-            "clear",
-            json!({"type": "agent.provider_subagents.clear.request",
-                   "parentAgentId": "p1"}),
-        ),
-        (
-            "timeline",
-            json!({"type": "agent.provider_subagents.timeline.get.request",
-                   "parentAgentId": "p1", "subagentId": "c1"}),
-        ),
-        (
-            "steer",
-            json!({"type": "agent.steer.withdraw.request",
-                   "agentId": "a1", "messageId": "m1"}),
-        ),
-        (
-            "graph",
-            json!({"type": "checkout.commits.graph.request", "cwd": "/tmp",
-                   "scope": "local", "expanded": [], "limit": 100}),
-        ),
-        (
-            "commit",
-            json!({"type": "checkout.commits.get.request", "cwd": "/tmp",
-                   "sha": "a".repeat(40)}),
-        ),
-        (
-            "file",
-            json!({"type": "checkout.commits.file_diff.request", "cwd": "/tmp",
-                   "sha": "a".repeat(40), "path": "a.txt"}),
-        ),
-        ("reports", json!({"type": "usage.list_reports.request"})),
-        ("legacy", json!({"type": "provider.usage.list.request"})),
-    ];
+    let requests = [(
+        "steer",
+        json!({"type": "agent.steer.withdraw.request",
+               "agentId": "a1", "messageId": "m1"}),
+    )];
     for (id, message) in requests {
         let response = request(&mut ws, id, message.clone()).await;
         assert_eq!(response["type"], "rpc_error", "{id}: {response}");

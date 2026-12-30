@@ -33,6 +33,10 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+# Claude's macOS Keychain service name hashes the NFC-normalized config dir.
+unicode-normalization = "0.1"
+# Claude OAuth `Retry-After` may be an HTTP date.
+httpdate = "1.0"
 # Push notifications to Paseo's apps, through Expo's push service.
 ureq.workspace = true
 # Schedules' cron cadences, in IANA time zones.

@@ -31,6 +31,7 @@ const DISCOVERY_WAIT: Duration = Duration::from_millis(500);
 const DISCOVERY_POLL: Duration = Duration::from_millis(20);
 const EVENT_RECONNECT_DELAY: Duration = Duration::from_millis(1_000);
 const EVENT_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_000);
+const EVENT_HEADERS_TIMEOUT: Duration = Duration::from_millis(1_000);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SUBAGENT_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 const BG_RUN_STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -89,6 +90,7 @@ pub struct ControlTimeouts {
     pub discovery_poll: Duration,
     pub event_reconnect: Duration,
     pub event_discovery: Duration,
+    pub event_headers: Duration,
 }
 
 impl Default for ControlTimeouts {
@@ -101,6 +103,7 @@ impl Default for ControlTimeouts {
             discovery_poll: DISCOVERY_POLL,
             event_reconnect: EVENT_RECONNECT_DELAY,
             event_discovery: EVENT_DISCOVERY_TIMEOUT,
+            event_headers: EVENT_HEADERS_TIMEOUT,
         }
     }
 }
@@ -199,22 +202,26 @@ impl PiControlClient {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// One raw control request, with the caller's timeout.
+    /// One raw control request, with the caller's timeout starting once
+    /// discovery has resolved.
     pub async fn request(&self, body: Value, timeout: Duration) -> Result<Value, ControlError> {
         if self.is_closed() {
             return Err(ControlError::Unavailable("Pi control client closed".into()));
         }
         let mut rx = self.closed_tx.subscribe();
-        let future = async {
-            let discovery = self.resolve_discovery(timeout).await?;
-            self.post(&discovery, &body, timeout).await
+        let discovery = tokio::select! {
+            biased;
+            _ = wait_closed(&mut rx) => {
+                return Err(ControlError::Unavailable("Pi control client closed".into()));
+            }
+            result = self.resolve_discovery(timeout) => result?,
         };
         tokio::select! {
             biased;
             _ = wait_closed(&mut rx) => {
                 Err(ControlError::Unavailable("Pi control client closed".into()))
             }
-            result = tokio::time::timeout(timeout.max(Duration::from_millis(1)), future) => {
+            result = tokio::time::timeout(timeout.max(Duration::from_millis(1)), self.post(&discovery, &body)) => {
                 match result {
                     Ok(result) => result,
                     Err(_) => Err(ControlError::Unavailable("Pi control request timed out".into())),
@@ -402,9 +409,17 @@ impl PiControlClient {
             match tokio::select! {
                 biased;
                 _ = wait_closed(&mut closed) => return,
-                result = self.open_event_stream(&discovery) => result,
+                result = tokio::time::timeout(
+                    self.timeouts.event_headers,
+                    self.open_event_stream(&discovery),
+                ) => match result {
+                    Ok(result) => result,
+                    Err(_) => Err(ControlError::Unavailable(
+                        "Pi control event stream timed out while opening".into(),
+                    )),
+                },
             } {
-                Ok((status, mut body)) if status == 200 => {
+                Ok((200, mut body)) => {
                     let mut pending = Vec::new();
                     loop {
                         let mut chunk = Vec::new();
@@ -487,7 +502,7 @@ impl PiControlClient {
         };
         let deadline = Instant::now() + wait;
         loop {
-            match self.read_discovery() {
+            match self.read_discovery().await {
                 Ok(discovery) => {
                     self.ever_connected.store(true, Ordering::SeqCst);
                     return Ok(discovery);
@@ -505,15 +520,18 @@ impl PiControlClient {
         }
     }
 
-    fn read_discovery(&self) -> Result<Discovery, ControlError> {
-        let text = match std::fs::read_to_string(&self.discovery_file) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    async fn read_discovery(&self) -> Result<Discovery, ControlError> {
+        let path = self.discovery_file.clone();
+        let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(path)).await;
+        let text = match read {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ControlError::Unavailable(
                     "Pi control discovery file is unavailable".into(),
                 ));
             }
-            Err(error) => return Err(map_io_error(error)),
+            Ok(Err(error)) => return Err(map_io_error(error)),
+            Err(error) => return Err(ControlError::Other(error.to_string())),
         };
         let value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
@@ -527,12 +545,7 @@ impl PiControlClient {
             .ok_or_else(|| ControlError::Unavailable("Pi control discovery file is invalid".into()))
     }
 
-    async fn post(
-        &self,
-        discovery: &Discovery,
-        body: &Value,
-        timeout: Duration,
-    ) -> Result<Value, ControlError> {
+    async fn post(&self, discovery: &Discovery, body: &Value) -> Result<Value, ControlError> {
         let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
         let host = format!("127.0.0.1:{}", discovery.port);
         let head = format!(
@@ -586,9 +599,6 @@ impl PiControlClient {
             serde_json::from_slice::<Value>(&bytes)
                 .map_err(|_| ControlError::Unavailable("Pi control response was not JSON".into()))
         };
-        // `post` is already inside `request`'s timeout; keep the argument as
-        // the same contract as Paseo's per-request timeout.
-        let _ = timeout;
         future.await
     }
 
@@ -827,6 +837,7 @@ fn is_unavailable_io(error: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::TimedOut
             | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::InvalidData
     )
 }
 
@@ -882,14 +893,16 @@ async fn read_response_head<R: AsyncBufRead + Unpin>(
     let status = parts
         .next()
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| ControlError::Other("Pi control response had no HTTP status".into()))?;
+        .ok_or_else(|| {
+            ControlError::Unavailable("Pi control response had no HTTP status".into())
+        })?;
     let mut headers = HashMap::new();
     loop {
         let read = read_line_bytes(reader, &mut line, 8192)
             .await
             .map_err(map_io_error)?;
         if read == 0 {
-            return Err(ControlError::Other(
+            return Err(ControlError::Unavailable(
                 "Pi control response ended inside its headers".into(),
             ));
         }
@@ -979,7 +992,7 @@ impl<R: AsyncBufRead + Unpin> HttpBody<R> {
                             .next()
                             .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
                             .ok_or_else(|| {
-                                ControlError::Other(
+                                ControlError::Unavailable(
                                     "Pi control response had a bad chunk size".into(),
                                 )
                             })?;
@@ -1088,6 +1101,11 @@ mod tests {
         }
         let permission = io::Error::from_raw_os_error(13);
         assert!(matches!(map_io_error(permission), ControlError::Other(_)));
+        let malformed = io::Error::new(io::ErrorKind::InvalidData, "bad protocol line");
+        assert!(matches!(
+            map_io_error(malformed),
+            ControlError::Unavailable(_)
+        ));
     }
 
     #[test]

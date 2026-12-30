@@ -20,6 +20,7 @@ pub mod control;
 pub mod history;
 pub mod process;
 pub mod session;
+pub mod subagents;
 pub mod tools;
 
 use std::path::{Path, PathBuf};
@@ -66,6 +67,8 @@ pub struct PiProvider {
     /// Where [`MCP_EXTENSION`] is written; without one, sessions get no
     /// MCP servers.
     extension_dir: Option<PathBuf>,
+    /// Where per-session bridge folders are created; tests isolate them.
+    bridge_root: Option<PathBuf>,
 }
 
 impl PiProvider {
@@ -89,6 +92,7 @@ impl PiProvider {
             trace_dir: std::env::var_os("BURROW_PI_TRACE").map(PathBuf::from),
             models: Arc::default(),
             extension_dir: None,
+            bridge_root: None,
         })
     }
 
@@ -213,7 +217,11 @@ impl Provider for PiProvider {
         let (events, event_rx) = mpsc::unbounded_channel();
         let mut env = spec.env.clone();
         let mut extensions = Vec::new();
-        let bridge_dir = bridge::BridgeDir::create().map_err(|error| ProviderError::Start {
+        let bridge_dir = match &self.bridge_root {
+            Some(root) => bridge::BridgeDir::create_in(root),
+            None => bridge::BridgeDir::create(),
+        }
+        .map_err(|error| ProviderError::Start {
             provider: "pi".into(),
             message: format!("could not create pi's control bridge: {error}"),
         })?;
@@ -273,10 +281,23 @@ impl Provider for PiProvider {
                             wakes: false,
                         });
                     }
-                    BridgeEvent::EntryCapture { .. }
-                    | BridgeEvent::SubmittedUserEntry { .. }
-                    | BridgeEvent::SteerReleased { .. }
-                    | BridgeEvent::Other(_) => {}
+                    BridgeEvent::SteerReleased { id } => {
+                        let _ = event_events.send(ProviderEvent::SteerReleased { id });
+                    }
+                    BridgeEvent::SubmittedUserEntry { entry } => {
+                        let _ = event_events.send(ProviderEvent::SubmittedUserEntry { entry });
+                    }
+                    BridgeEvent::EntryCapture {
+                        reason,
+                        tree_entries,
+                    } => {
+                        // Burrow has no branch-navigation UI, so capture
+                        // snapshots are logged rather than kept in memory.
+                        tracing::debug!(?reason, entries = tree_entries.len(), "Pi entry capture");
+                    }
+                    BridgeEvent::Other(value) => {
+                        tracing::debug!(?value, "unrecognised Pi control event");
+                    }
                 }
             }
             handle.abort();
@@ -429,6 +450,7 @@ mod tests {
             trace_dir: None,
             models: Arc::default(),
             extension_dir: None,
+            bridge_root: None,
         };
         assert_eq!(pi.mcp_extension().unwrap(), None);
         let pi = pi.with_extension_dir(dir.clone());
@@ -438,5 +460,208 @@ mod tests {
         pi.mcp_extension().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), MCP_EXTENSION);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pi_start_tests {
+    use super::*;
+    use burrow_provider::{Command, ProviderEvent};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn node() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("node"))
+            .find(|candidate| candidate.is_file())
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "burrow-pi-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_pi(dir: &Path, node: &Path) -> PathBuf {
+        let body = include_str!("../tests/fixtures/fake_pi.mjs");
+        let body = body.strip_prefix("#!/usr/bin/env node\n").unwrap_or(body);
+        let path = dir.join("pi");
+        std::fs::write(&path, format!("#!{}\n{body}", node.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn provider(binary: PathBuf, bridge_root: PathBuf, extension_dir: PathBuf) -> PiProvider {
+        PiProvider {
+            binary,
+            version: None,
+            trace_dir: None,
+            models: Arc::default(),
+            extension_dir: Some(extension_dir),
+            bridge_root: Some(bridge_root),
+        }
+    }
+
+    fn spec(cwd: &Path, args_log: &Path) -> SessionSpec {
+        SessionSpec {
+            cwd: cwd.to_string_lossy().into_owned(),
+            system_prompt: None,
+            env: vec![(
+                "BURROW_FAKE_PI_ARGS".into(),
+                args_log.to_string_lossy().into_owned(),
+            )],
+            unset: Vec::new(),
+            mcp_servers: vec![McpServer {
+                name: "paseo".into(),
+                url: "http://127.0.0.1:4100/mcp".into(),
+                headers: Vec::new(),
+                stdio: None,
+            }],
+            ..SessionSpec::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn start_passes_bridge_and_mcp_extensions_and_routes_background_work() {
+        let Some(node) = node() else {
+            eprintln!(
+                "SKIP start_passes_bridge_and_mcp_extensions_and_routes_background_work: node not on PATH"
+            );
+            return;
+        };
+        let root = scratch("start");
+        let bridge_root = root.join("bridges");
+        let extension_dir = root.join("extensions");
+        let cwd = root.join("cwd");
+        for dir in [&bridge_root, &extension_dir, &cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let args_log = root.join("args.jsonl");
+        let provider = provider(
+            fake_pi(&root, &node),
+            bridge_root.clone(),
+            extension_dir.clone(),
+        );
+        let session = provider
+            .start(spec(&cwd, &args_log))
+            .expect("provider starts");
+        let ProviderSession {
+            commands,
+            mut events,
+            control,
+        } = session;
+        assert!(control.is_some(), "Pi exposes a session control handle");
+
+        let background = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(ProviderEvent::BackgroundWork { running, wakes }) => {
+                        return (running, wakes);
+                    }
+                    Some(_) => {}
+                    None => panic!("session events closed before BackgroundWork"),
+                }
+            }
+        })
+        .await
+        .expect("BackgroundWork in time");
+        assert_eq!(background, (1, false));
+
+        let logged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&args_log).expect("fake pi argued"))
+                .expect("args log line");
+        let args: Vec<&str> = logged["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        let extensions: Vec<&str> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| **arg == "--extension")
+            .map(|(index, _)| args[index + 1])
+            .collect();
+        assert_eq!(extensions.len(), 2, "{args:?}");
+        let bridge_extension = PathBuf::from(extensions[0]);
+        assert!(
+            bridge_extension.starts_with(&bridge_root),
+            "{bridge_extension:?}"
+        );
+        assert!(
+            bridge_extension
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(bridge::BRIDGE_DIR_PREFIX)
+        );
+        assert_eq!(
+            PathBuf::from(extensions[1]),
+            extension_dir.join("burrow-mcp-servers.mjs")
+        );
+        let mcp: Value = serde_json::from_str(
+            logged["mcpServers"]
+                .as_str()
+                .expect("MCP servers carried in env"),
+        )
+        .unwrap();
+        assert_eq!(mcp["paseo"]["url"], "http://127.0.0.1:4100/mcp");
+
+        let bridge_dir = bridge_extension.parent().unwrap().to_path_buf();
+        assert!(bridge_dir.exists());
+        commands.send(Command::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, ProviderEvent::Exited { .. }) {
+                    return;
+                }
+            }
+            panic!("events closed before Exited");
+        })
+        .await
+        .expect("Exited in time");
+        assert!(!bridge_dir.exists(), "bridge dir removed on close");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn start_cleans_up_bridge_when_pi_cannot_launch() {
+        let root = scratch("failed");
+        let bridge_root = root.join("bridges");
+        let extension_dir = root.join("extensions");
+        let cwd = root.join("cwd");
+        for dir in [&bridge_root, &extension_dir, &cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let provider = provider(root.join("missing-pi"), bridge_root.clone(), extension_dir);
+        let args_log = root.join("args.jsonl");
+        let mut session = provider.start(spec(&cwd, &args_log)).expect("spawns task");
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = session.events.recv().await {
+                if let ProviderEvent::Exited { error } = event {
+                    return error;
+                }
+            }
+            panic!("events closed before Exited");
+        })
+        .await
+        .expect("Exited in time");
+        assert!(error.is_some(), "failed launch reports an error");
+        let left: Vec<_> = std::fs::read_dir(&bridge_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "bridge dir removed after failed start: {left:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

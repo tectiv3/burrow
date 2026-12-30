@@ -157,6 +157,9 @@ pub(crate) async fn create_then<R>(
         ));
     }
     let mut request = request;
+    if let Some(mode) = request.mode_id.as_deref() {
+        provider.validate_mode(mode)?;
+    }
     let info = provider.info();
     let caller = match request.caller_agent_id.clone() {
         Some(caller_id) => Some(
@@ -190,6 +193,9 @@ pub(crate) async fn create_then<R>(
             }),
         request.unattended,
     )?;
+    if let Some(mode) = request.mode_id.as_deref() {
+        provider.validate_mode(mode)?;
+    }
     if let Some(caller) = caller {
         let caller_id = caller.id.clone();
         if request.workspace_id.is_none() {

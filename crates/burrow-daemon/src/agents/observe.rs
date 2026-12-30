@@ -180,6 +180,7 @@ pub(crate) fn head(daemon: &Daemon, agent_id: &str) -> u64 {
 
 /// The agent's record: active, or archived.
 pub(crate) fn snapshot(daemon: &Daemon, agent_id: &str) -> Option<AgentSnapshot> {
+    crate::working_checkout::revalidate_agent(daemon, agent_id);
     daemon.read(|store| store.find_agent(agent_id).cloned())
 }
 

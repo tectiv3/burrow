@@ -437,7 +437,15 @@ async fn provision(
             }
             let cwd = text(&git::resolve(Path::new(&cwd)));
             let probe_dir = PathBuf::from(&cwd);
-            let facts = blocking(move || git::probe(&probe_dir)).await;
+            let (facts, worktree_stat) = blocking(move || {
+                let facts = git::probe(&probe_dir);
+                let stat = facts.as_ref().and_then(|_| git::worktree_stat(&probe_dir));
+                (facts, stat)
+            })
+            .await;
+            if let Some(stat) = worktree_stat {
+                daemon.worktree_stats.remember(Path::new(&cwd), stat);
+            }
             let title = (request.title.as_deref().map(str::trim))
                 .filter(|t| !t.is_empty())
                 .map(str::to_string)
@@ -487,6 +495,7 @@ async fn provision(
                 let new = NewWorkspace {
                     cwd: cwd.clone(),
                     git: facts,
+                    worktree_stat,
                     background,
                     title,
                     project_id: project_id.clone(),

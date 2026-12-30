@@ -53,9 +53,6 @@ const REFRESH_EVERY: Duration = Duration::from_secs(1);
 
 const READ_ONLY: &[(&str, &str)] = &[("GIT_OPTIONAL_LOCKS", "0")];
 
-/// `git hash-object -t tree /dev/null`. Paseo diffs an unborn `HEAD` against it.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
 /// Paseo's `GIT_PATCH_FORMAT_ARGS`, plus `--no-textconv`, so a patch parses
 /// the same way whatever the host's git config says.
 const FORMAT: &[&str] = &[
@@ -485,7 +482,11 @@ fn compute(cwd: &Path, compare: &Compare) -> Snapshot {
 
 fn ends(cwd: &Path, compare: &Compare) -> Result<Option<Ends>, String> {
     if compare.mode == Mode::Uncommitted {
-        let base = head_sha(cwd).unwrap_or_else(|| EMPTY_TREE.to_string());
+        let base = match head_sha(cwd) {
+            Some(sha) => sha,
+            None => git::empty_tree(cwd)
+                .ok_or_else(|| "Git could not identify the empty tree".to_string())?,
+        };
         return Ok(Some(Ends {
             base,
             head: None,
@@ -501,8 +502,10 @@ fn ends(cwd: &Path, compare: &Compare) -> Result<Option<Ends>, String> {
         return if compare.mode == Mode::Base {
             Ok(None)
         } else {
+            let base = git::empty_tree(cwd)
+                .ok_or_else(|| "Git could not identify the empty tree".to_string())?;
             Ok(Some(Ends {
-                base: EMPTY_TREE.into(),
+                base,
                 head: None,
                 untracked: true,
             }))
@@ -965,17 +968,17 @@ fn parse_raw(text: &str) -> Result<Vec<RawFile>, String> {
     Ok(files)
 }
 
-struct Hunk {
-    old_start: u64,
-    old_count: u64,
-    new_start: u64,
-    new_count: u64,
-    lines: Vec<(&'static str, String)>,
+pub(crate) struct Hunk {
+    pub(crate) old_start: u64,
+    pub(crate) old_count: u64,
+    pub(crate) new_start: u64,
+    pub(crate) new_count: u64,
+    pub(crate) lines: Vec<(&'static str, String)>,
 }
 
 /// Paseo's `parseSectionBody`: counts come from numstat, not from here. The
 /// header line is the `@@ … @@` span, without a trailing function name.
-fn parse_hunks(text: &str) -> Vec<Hunk> {
+pub(crate) fn parse_hunks(text: &str) -> Vec<Hunk> {
     let mut hunks = Vec::new();
     let mut current: Option<Hunk> = None;
     for line in text.split('\n') {
@@ -1068,7 +1071,7 @@ fn file_json(draft: &Draft, status: &str, hunks: Vec<Value>) -> Value {
     Value::Object(file)
 }
 
-fn hunks_json(hunks: &[Hunk]) -> Vec<Value> {
+pub(crate) fn hunks_json(hunks: &[Hunk]) -> Vec<Value> {
     hunks
         .iter()
         .map(|hunk| {
