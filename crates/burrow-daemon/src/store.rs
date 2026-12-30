@@ -316,6 +316,11 @@ pub enum StoreEvent {
         resource: crate::synced::Resource,
         change: crate::synced::Change,
     },
+    /// The access directory changed (`access.accounts.changed` observers).
+    Access {
+        accounts: Vec<burrow_protocol::access::AccountEntry>,
+        invitations: Vec<burrow_protocol::access::InvitationSummary>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

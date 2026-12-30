@@ -43,19 +43,20 @@ use crate::{daemon_requests, workspace_requests};
 const FIRE_AND_FORGET: &[&str] = &["voice_audio_chunk", "abort_request", "audio_played"];
 
 /// Why a request failed, before it is turned into a frame.
-enum Failure {
+pub(crate) enum Failure {
     /// The message did not validate (or names no request Burrow knows).
     Schema,
     /// The handler refused it: `rpc_error` with this code and message.
     Rpc(&'static str, String),
 }
 
-type Outcome = Result<Vec<Value>, Failure>;
+pub(crate) type Outcome = Result<Vec<Value>, Failure>;
 
 pub fn handle(
     daemon: &Arc<Daemon>,
     subs: &mut Subscriptions,
     shape: ClientShape,
+    caller: &crate::access_requests::AccessCaller,
     late: &Late,
     message: Value,
 ) -> Vec<Value> {
@@ -218,6 +219,9 @@ pub fn handle(
         }
         other if crate::import_sessions::KINDS.contains(&other) => {
             crate::import_sessions::handle(daemon, other, &message, late).ok_or(Failure::Schema)
+        }
+        other if burrow_protocol::access::REQUEST_KINDS.contains(&other) => {
+            crate::access_requests::handle(daemon, subs, caller, other, &message)
         }
         other if FIRE_AND_FORGET.contains(&other) => Ok(Vec::new()),
         _ => Err(Failure::Schema),

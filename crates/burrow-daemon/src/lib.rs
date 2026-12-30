@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access_requests;
 pub mod access_store;
 pub mod agent_requests;
 pub mod agents;

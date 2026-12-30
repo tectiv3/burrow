@@ -138,6 +138,9 @@ pub enum Subscription {
         /// Held, not read: while it is, the collection is watched.
         watch: Option<Arc<()>>,
     },
+    /// `access.accounts.list.request` with `observe`: the live account
+    /// directory (`access.accounts.changed`).
+    AccessAccounts,
 }
 
 /// In an `agent_attention_required` event, the connection told to show a
@@ -513,6 +516,20 @@ fn route_one(
             let mut payload = object(chosen.clone());
             payload.insert("subscriptionId".into(), id.into());
             Some(session("providers_snapshot_update", Value::Object(payload)))
+        }
+        (
+            Subscription::AccessAccounts,
+            StoreEvent::Access {
+                accounts,
+                invitations,
+            },
+        ) => {
+            let payload = burrow_protocol::access::AccessAccountsChanged {
+                subscription_id: id.to_string(),
+                accounts: accounts.clone(),
+                invitations: Some(invitations.clone()),
+            };
+            Some(session("access.accounts.changed", payload))
         }
         _ => None,
     }

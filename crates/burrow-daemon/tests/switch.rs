@@ -223,10 +223,22 @@ async fn a_switch_moves_the_chat_and_keeps_its_history() {
     assert_eq!(prompted, ["hello there", "Continue on second"]);
 
     // A client that does not read provider switches does not see the row.
+    let caller = burrow_daemon::access_requests::AccessCaller {
+        connection_id: 0,
+        account_id: "owner".into(),
+        permissions: burrow_daemon::access_store::OWNER_PERMISSIONS.to_vec(),
+        credential_id: None,
+        device_key: None,
+        proven_device: None,
+        route: burrow_daemon::access_store::AccessRoute::Local,
+        auth_method: burrow_daemon::auth::AuthMethod::Unprotected,
+        session_id: None,
+    };
     let page = burrow_daemon::handlers::handle(
         &h.daemon,
         &mut burrow_daemon::subscriptions::Subscriptions::for_client(false),
         burrow_daemon::agent_requests::ClientShape::default(),
+        &caller,
         &tokio::sync::mpsc::unbounded_channel().0,
         json!({"type": "fetch_agent_timeline_request", "requestId": "legacy",
                "agentId": agent, "direction": "tail", "limit": 100}),

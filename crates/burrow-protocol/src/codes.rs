@@ -24,6 +24,7 @@ pub mod rpc {
     pub const HANDLER_ERROR: &str = "handler_error";
     pub const ACCESS_DENIED: &str = "access_denied";
     pub const INVALID_REQUEST: &str = "invalid_request";
+    pub const INVALID_INPUT: &str = "invalid_input";
 }
 
 /// The first frame must be a hello within this long.

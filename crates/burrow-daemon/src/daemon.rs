@@ -502,6 +502,16 @@ impl Daemon {
     pub fn changes(&self) -> broadcast::Receiver<Arc<StoreEvent>> {
         self.events.subscribe()
     }
+
+    /// Publishes the current access directory to `access.accounts.changed`
+    /// observers after an access mutation.
+    pub fn notify_access_changed(&self) {
+        let snapshot = self.access.accounts_snapshot(SystemTime::now());
+        let _ = self.events.send(Arc::new(StoreEvent::Access {
+            accounts: snapshot.accounts,
+            invitations: snapshot.invitations,
+        }));
+    }
 }
 
 #[cfg(test)]

@@ -112,16 +112,30 @@ impl ConnectionRegistry {
 
     pub fn snapshot(&self) -> Vec<(ConnectionId, ConnectionView)> {
         let entries = self.lock();
-        entries
+        let mut snapshot: Vec<(ConnectionId, ConnectionView)> = entries
             .iter()
             .map(|(id, record)| (*id, record.view.clone()))
-            .collect()
+            .collect();
+        snapshot.sort_by_key(|(id, _)| *id);
+        snapshot
     }
 
     pub fn set_session_id(&self, id: ConnectionId, session_id: Option<String>) {
         let mut entries = self.lock();
         if let Some(record) = entries.get_mut(&id) {
             record.view.session_id = session_id;
+        }
+    }
+
+    /// Binds a connection to a device credential enrolled after admission
+    /// (policy change auto-enrollment), so revocation finds the socket.
+    pub fn adopt_credential(&self, id: ConnectionId, credential_id: &str) {
+        let mut entries = self.lock();
+        if let Some(record) = entries.get_mut(&id) {
+            record.view.credential_id = Some(credential_id.to_string());
+            if record.view.auth_method == AuthMethod::Unprotected {
+                record.view.auth_method = AuthMethod::Credential;
+            }
         }
     }
 

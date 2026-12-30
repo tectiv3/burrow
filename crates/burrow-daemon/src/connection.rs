@@ -23,15 +23,17 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tracing::{debug, info, warn};
 
+use crate::access_requests::AccessCaller;
 use crate::access_store::{
-    AccessError, AccessRoute, OWNER_ACCOUNT_ID, ProvenDevice, SavedDeviceCredential,
+    AccessError, AccessRoute, OWNER_ACCOUNT_ID, OWNER_PERMISSIONS, ProvenDevice,
+    SavedDeviceCredential,
 };
 use crate::agent_requests::ClientShape;
 use crate::auth::{
     Admission, AuthMethod, PasswordAttemptResult, credential_matches, password_source_key,
     route_for,
 };
-use crate::connections::{CloseSignal, ConnectionId, ConnectionView};
+use crate::connections::{CloseSignal, ConnectionView};
 use crate::daemon::Daemon;
 use crate::device_auth::{
     generate_nonce, is_valid_ed25519_public_key_b64, verify_device_auth_challenge,
@@ -239,26 +241,34 @@ pub async fn run(
     let end = match hello {
         Ok(hello) => {
             info!(%peer, client_id = hello.hello.client_id(), "client connected");
+            let AdmittedHello { hello, admission } = hello;
             let shape = ClientShape {
-                compact_provider_snapshots: hello.hello.has(capability::COMPACT_PROVIDER_SNAPSHOTS),
-                chunked_terminal_replay: hello.hello.has(capability::TERMINAL_CHUNKED_REPLAY),
-                owned_subscriptions: hello.hello.has(capability::OWNED_SUBSCRIPTIONS),
-                active_turn_behaviors: hello.hello.has(capability::AGENT_ACTIVE_TURN_BEHAVIORS),
-                provider_switches: hello.hello.has(capability::TIMELINE_PROVIDER_SWITCHES),
-                waiting_status: hello.hello.has(capability::WORKSPACE_WAITING_STATUS),
+                compact_provider_snapshots: hello.has(capability::COMPACT_PROVIDER_SNAPSHOTS),
+                chunked_terminal_replay: hello.has(capability::TERMINAL_CHUNKED_REPLAY),
+                owned_subscriptions: hello.has(capability::OWNED_SUBSCRIPTIONS),
+                active_turn_behaviors: hello.has(capability::AGENT_ACTIVE_TURN_BEHAVIORS),
+                provider_switches: hello.has(capability::TIMELINE_PROVIDER_SWITCHES),
+                waiting_status: hello.has(capability::WORKSPACE_WAITING_STATUS),
             };
             out.waiting_status = shape.waiting_status;
-            let admission = hello.admission;
+            let session_id = hello.client_id().to_string();
+            let client_type = client_type_name(hello.client_type);
+            let proven_device = admission.device_key.as_ref().map(|key| ProvenDevice {
+                public_key_b64: key.clone(),
+                label: device_label(&hello, client_type),
+                client_type: client_type.to_string(),
+            });
             let view = ConnectionView {
                 account_id: admission.account_id.clone(),
                 credential_id: admission.credential_id.clone(),
                 device_key: admission.device_key.clone(),
                 auth_method: admission.auth_method,
                 route: admission.route,
-                session_id: None,
+                session_id: Some(session_id.clone()),
             };
             let (registration, close_rx) = daemon.connections.register(view);
             let connection_id = registration.id();
+            daemon.pause("access-after-register");
             if let Some(replaced) = &admission.replaced_credential_id {
                 let closed = daemon
                     .connections
@@ -267,17 +277,37 @@ pub async fn run(
                     info!(closed, credential_id = %replaced, "closed connections bound to a replaced credential");
                 }
             }
-            out.send(&daemon.server_info_for(&admission).frame());
-            let end = session(
-                &daemon,
-                &mut stream,
-                &mut out,
-                shape,
-                shutdown,
+            let caller = AccessCaller {
                 connection_id,
-                close_rx,
-            )
-            .await;
+                account_id: admission.account_id.clone(),
+                permissions: OWNER_PERMISSIONS.to_vec(),
+                credential_id: admission.credential_id.clone(),
+                device_key: admission.device_key.clone(),
+                proven_device,
+                route: admission.route,
+                auth_method: admission.auth_method,
+                session_id: Some(session_id),
+            };
+            let end = if admission_is_live(&daemon, &admission) {
+                out.send(&daemon.server_info_for(&admission).frame());
+                session(
+                    &daemon,
+                    &mut stream,
+                    &mut out,
+                    shape,
+                    &caller,
+                    shutdown,
+                    close_rx,
+                )
+                .await
+            } else {
+                let reason = if daemon.access.status_for(&admission.account_id).is_err() {
+                    "Account revoked"
+                } else {
+                    "Credential revoked"
+                };
+                End::CloseWith(4401, reason.to_string())
+            };
             drop(registration);
             end
         }
@@ -670,6 +700,7 @@ async fn decide_admission(
                 now,
             )
             .map_err(access_error_to_decide)?;
+        daemon.notify_access_changed();
         return Ok(Admission {
             account_id: redemption.account.id,
             account_label: redemption.account.label,
@@ -777,6 +808,7 @@ async fn decide_admission(
                                 now,
                             )
                             .map_err(access_error_to_decide)?;
+                        daemon.notify_access_changed();
                         credential_id = Some(enrolled.credential.id);
                         replaced_credential_id =
                             enrolled.replaced.map(|replaced| replaced.credential_id);
@@ -824,6 +856,17 @@ async fn decide_admission(
     ))
 }
 
+/// Whether the store still considers an admission's credential and account
+/// live. Checked after registration so a revocation racing admission closes
+/// the pending socket instead of leaving it live.
+fn admission_is_live(daemon: &Daemon, admission: &Admission) -> bool {
+    let now = SystemTime::now();
+    match &admission.credential_id {
+        Some(credential_id) => daemon.access.is_credential_active(credential_id, now),
+        None => daemon.access.status_for(&admission.account_id).is_ok(),
+    }
+}
+
 /// Forgets a connection's client ([`crate::push::Clients`]), and the Reef
 /// routing over it, when dropped.
 struct Gone<'a>(&'a Daemon, u64);
@@ -842,8 +885,8 @@ async fn session(
     stream: &mut SplitStream<Socket>,
     out: &mut Outbox,
     shape: ClientShape,
+    caller: &AccessCaller,
     mut shutdown: watch::Receiver<bool>,
-    _connection_id: ConnectionId,
     mut close_rx: mpsc::UnboundedReceiver<CloseSignal>,
 ) -> End {
     // Replies to requests that finish later (agent operations).
@@ -886,7 +929,9 @@ async fn session(
                 match frame {
                     Message::Text(text) => match parse_inbound(text.as_str()) {
                         Ok(Inbound::Session(message)) => {
-                            for frame in handlers::handle(daemon, &mut subs, shape, &late, message) {
+                            for frame in
+                                handlers::handle(daemon, &mut subs, shape, caller, &late, message)
+                            {
                                 out.send(&frame);
                             }
                         }
