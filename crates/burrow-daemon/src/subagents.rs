@@ -929,18 +929,17 @@ async fn control_inner(
             ),
         );
     };
-    let control = match crate::agents::control_channel(daemon, &request.parent_agent_id) {
-        Ok(Some(control)) => control,
-        Ok(None) => {
-            return ControlResult::refused(
-                Some(ProviderSubagentControlCode::NoControlChannel),
-                format!(
-                    "Provider '{}' does not expose subagent controls.",
-                    row.provider
-                ),
-            );
-        }
-        Err(error) => return ControlResult::refused(None, error),
+    // Live-only: controlling an already-closed or unavailable provider
+    // cannot start a session to get a control channel, so it is refused the
+    // same way as a provider with no control handle.
+    let Some(control) = daemon.agents.live_control(&request.parent_agent_id) else {
+        return ControlResult::refused(
+            Some(ProviderSubagentControlCode::NoControlChannel),
+            format!(
+                "Provider '{}' does not expose subagent controls.",
+                row.provider
+            ),
+        );
     };
     let action = match request.action {
         ProviderSubagentAction::Stop => SubagentControlAction::Stop,

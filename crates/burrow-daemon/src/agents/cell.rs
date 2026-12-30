@@ -1335,42 +1335,67 @@ impl AgentCell {
     }
 
     /// Pi's bridge reported `steer_released`: the steer left its hold queue.
+    /// A late release for a turn-end undelivered tombstone redeems its row
+    /// instead of adding a second one.
     pub(super) fn release_provider_steer(
         &self,
         id: &str,
+        generation: u64,
+        amend_row: impl FnOnce(u64),
         sync: impl FnOnce(&[WaitingSteer]),
     ) -> bool {
         let mut run = self.run_lock();
-        if !steering::provider_release(&mut run.state.held_steers, id) {
-            return false;
+        match steering::provider_release(&mut run.state.held_steers, id) {
+            None => false,
+            Some(steering::ProviderRelease::Released) => {
+                let waiting = steering::waiting_steers(&run.state.held_steers);
+                sync(&waiting);
+                self.changed.send_modify(|n| *n += 1);
+                true
+            }
+            Some(steering::ProviderRelease::Redeemed(steer)) => {
+                if let Some(seq) = steer.undelivered_row {
+                    amend_row(seq);
+                }
+                self.bind_provider_steer(&steer.message_id, generation, &steer.turn_id);
+                self.changed.send_modify(|n| *n += 1);
+                true
+            }
         }
-        let waiting = steering::waiting_steers(&run.state.held_steers);
-        sync(&waiting);
-        self.changed.send_modify(|n| *n += 1);
-        true
     }
 
     /// Pi's bridge reported `submitted_user_entry`: settle the matching
     /// bridge steer as read, recording its timeline row before clearing it
-    /// from `waitingSteers`.
+    /// from `waitingSteers`. A late entry for an undelivered tombstone amends
+    /// that row rather than appending a second one.
     pub(super) fn settle_provider_submitted(
         &self,
         steer_id: &str,
         generation: u64,
         record_row: impl FnOnce(Value, Option<String>),
+        amend_row: impl FnOnce(u64),
         sync: impl FnOnce(&[WaitingSteer]),
     ) -> bool {
         let mut run = self.run_lock();
-        let Some(steer) = steering::provider_submitted(&mut run.state.held_steers, steer_id) else {
+        let Some(submitted) = steering::provider_submitted(&mut run.state.held_steers, steer_id)
+        else {
             return false;
         };
-        let turn = run
-            .state
-            .active_turn()
-            .map(str::to_string)
-            .unwrap_or_else(|| steer.turn_id.clone());
-        record_row(steer.user_message.clone(), Some(turn.clone()));
-        self.bind_provider_steer(&steer.message_id, generation, &turn);
+        let steer = submitted.steer;
+        if submitted.amend_undelivered {
+            if let Some(seq) = steer.undelivered_row {
+                amend_row(seq);
+            }
+            self.bind_provider_steer(&steer.message_id, generation, &steer.turn_id);
+        } else {
+            let turn = run
+                .state
+                .active_turn()
+                .map(str::to_string)
+                .unwrap_or_else(|| steer.turn_id.clone());
+            record_row(steer.user_message.clone(), Some(turn.clone()));
+            self.bind_provider_steer(&steer.message_id, generation, &turn);
+        }
         let waiting = steering::waiting_steers(&run.state.held_steers);
         sync(&waiting);
         self.changed.send_modify(|n| *n += 1);
@@ -1414,6 +1439,9 @@ impl AgentCell {
         let mut kept = VecDeque::new();
         for mut steer in run.state.held_steers.drain(..) {
             if steer.reports_settlement && steer.state != steering::SteerState::Read {
+                if steer.state == steering::SteerState::Undelivered {
+                    continue;
+                }
                 steer.prompt = None;
                 self.end_tracked_steer(
                     &steer.message_id,

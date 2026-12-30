@@ -106,6 +106,26 @@ impl Timeline {
         row
     }
 
+    /// Clears the `undelivered` marker on `seq` when a late bridge event
+    /// proves the steer was delivered. Rebuilds the projection because the
+    /// row's item changed.
+    pub fn clear_undelivered(&mut self, seq: u64) -> Option<Row> {
+        let updated = {
+            let row = self.rows.iter_mut().find(|row| row.seq == seq)?;
+            let item = row.item.as_object_mut()?;
+            if item.remove("undelivered") != Some(Value::Bool(true)) {
+                return None;
+            }
+            row.clone()
+        };
+        self.projection = Projection::new(&self.rows);
+        Some(updated)
+    }
+
+    pub fn set_epoch(&mut self, epoch: String) {
+        self.epoch = epoch;
+    }
+
     /// Puts a completed turn's metrics on the row the app hangs its turn
     /// footer on: the turn's last assistant message, else its last
     /// non-trigger row. Returns that row's seq when stamped.

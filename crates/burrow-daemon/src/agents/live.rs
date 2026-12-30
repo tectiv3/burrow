@@ -587,7 +587,19 @@ fn settle_tracked_steers(
                     },
                 );
             }
-            super::steering::record_undelivered(daemon, agent_id, &provider.dropped);
+            let seqs = super::steering::record_undelivered(daemon, agent_id, &provider.dropped);
+            for (held, seq) in provider.dropped.iter().zip(seqs) {
+                let Some(seq) = seq else { continue };
+                let Some(tombstone) = state.held_steers.iter_mut().rev().find(|steer| {
+                    steer.reports_settlement
+                        && steer.message_id == held.message_id
+                        && steer.state == super::steering::SteerState::Undelivered
+                        && steer.undelivered_row.is_none()
+                }) else {
+                    continue;
+                };
+                tombstone.undelivered_row = Some(seq);
+            }
             for held in &provider.read {
                 record(
                     daemon,
@@ -608,7 +620,7 @@ fn settle_tracked_steers(
                         },
                     );
                 }
-                super::steering::record_undelivered(daemon, agent_id, &dropped);
+                let _ = super::steering::record_undelivered(daemon, agent_id, &dropped);
             }
             super::steering::sync_waiting_steers(
                 daemon,
@@ -618,7 +630,7 @@ fn settle_tracked_steers(
         }
         RunGuard::Orphan(_) => {
             let dropped = super::steering::take_unreleased(&mut state.held_steers);
-            super::steering::record_undelivered(daemon, agent_id, &dropped);
+            let _ = super::steering::record_undelivered(daemon, agent_id, &dropped);
             state.held_steers.clear();
         }
     }
@@ -834,9 +846,12 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
             crate::subagents::apply_provider_event(daemon, agent_id, event);
         }
         ProviderEvent::SteerReleased { id } => {
-            let changed = live.cell.release_provider_steer(&id, |waiting| {
-                super::steering::sync_waiting_steers(daemon, agent_id, waiting)
-            });
+            let changed = live.cell.release_provider_steer(
+                &id,
+                live.generation,
+                |seq| super::steering::amend_undelivered(daemon, agent_id, seq),
+                |waiting| super::steering::sync_waiting_steers(daemon, agent_id, waiting),
+            );
             debug!(agent_id, steer_id = %id, changed, "provider released a tracked steer");
         }
         ProviderEvent::SubmittedUserEntry { entry } => {
@@ -848,6 +863,7 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
                     steer_id,
                     live.generation,
                     |row, turn| record(daemon, agent_id, turn, row),
+                    |seq| super::steering::amend_undelivered(daemon, agent_id, seq),
                     |waiting| super::steering::sync_waiting_steers(daemon, agent_id, waiting),
                 )
             });
@@ -1341,7 +1357,9 @@ pub(super) async fn interrupt_turn(
         && let Some(control) = live.control.clone()
     {
         let had = live.cell.drop_unreleased_provider_steers(
-            |dropped| super::steering::record_undelivered(daemon, agent_id, dropped),
+            |dropped| {
+                let _ = super::steering::record_undelivered(daemon, agent_id, dropped);
+            },
             |waiting| super::steering::sync_waiting_steers(daemon, agent_id, waiting),
         );
         if had {

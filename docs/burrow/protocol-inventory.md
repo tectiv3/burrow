@@ -72,7 +72,7 @@ outbound messages are `{type, payload}`. Both travel inside `{"type":"session","
 | `fetch_agent_timeline_request` | C→D | Timeline page: `tail`/`before`/`after`, `cursor{epoch,seq}`, `limit` (app: 40) | yes | P0 | done (unprojected rows) |
 | `agent.timeline.set_subscription.request` | C→D | The complete set of agents whose live stream this subscription carries | yes | P0 | done |
 | `agent_stream` | D→C | Live event: `timeline` rows (with `seq`, `epoch`), `turn_*`, `thread_started`, `permission_*`, `attention_required` | yes | P0 | done (timeline rows) |
-| `agent.timeline.replacement` | D→C | Timeline rebuilt (new epoch); refetch the tail | yes | P1 | |
+| `agent.timeline.replacement` | D→C | Timeline rebuilt (new epoch); refetch the tail | yes | P1 | done |
 | `agent.create.request` | C→D | Create (modern, with receipts); `agent.create.update`* when subscribed | yes | P1 | done |
 | `create_agent_request` | C→D | Legacy create; reply `status{agent_created\|agent_create_failed}` | | P1 | done |
 | `send_agent_message_request` | C→D | Prompt: `text`, `messageId`, `images?`, `attachments?`, `activeTurnBehavior?` (`queue` for any sender, Paseo 0.19), `sourceAgentId?` (Paseo 0.12, behind `agentMessageProvenance`: the sending agent; delivered with a `<paseo-message kind="agent-message" …/>` marker and recorded as an `agent_message` call), `sessionMode?` (Paseo 0.13: the mode set before the prompt; one the agent cannot take refuses the send). A queued message's reply carries its receipt (`deliveryStatus`, `messageId`, `activeTurnBehavior`, `guidance`), at admission for a client with `agent_active_turn_behaviors` | yes | P1 | done |
@@ -89,9 +89,13 @@ outbound messages are `{type, payload}`. Both travel inside `{"type":"session","
 | `agent.timeline.list_prompts.request` | C→D | Prompt index for jump-to-prompt | yes | P1 | |
 | `list_commands_request` | C→D | Slash commands and skills for an agent or draft | yes | P1 | |
 | `agent.detach.request` | C→D | Detach a child agent (`paseo detach`) | yes | P1 | done: drops `paseo.parent-agent-id` |
-| `agent.provider_subagents.list.request` | C→D | Provider sub-agents of an agent (feature `providerSubagents`) | yes | P1 | |
-| `agent.provider_subagents.timeline.get.request` | C→D | A sub-agent's timeline | yes | P1 | |
-| `agent.provider_subagents.update` | D→C | Sub-agent upsert / timeline / remove | yes | P1 | |
+| `agent.provider_subagents.list.request` | C→D | Provider sub-agents of an agent (feature `providerSubagents`) | yes | P1 | done |
+| `agent.provider_subagents.clear.request` | C→D | Clear terminal sub-agent rows (feature `providerSubagentClear`) | yes | P1 | done |
+| `agent.provider_subagents.archive.request` | C→D | Archive sub-agent rows (feature `providerSubagentArchive`) | yes | P1 | done |
+| `agent.provider_subagents.timeline.get.request` | C→D | A sub-agent's timeline (feature `projectedSubagentTimeline`) | yes | P1 | done |
+| `agent.provider_subagents.control.request` | C→D | Stop or background a live sub-agent run (feature `providerSubagentControl`) | yes | P1 | done |
+| `agent.provider_subagents.update` | D→C | Sub-agent upsert / timeline / remove | yes | P1 | done |
+| `agent.steer.withdraw.request` | C→D | Withdraw a held tracked steer (feature `steerTracking`) | yes | P1 | done |
 | `agent_deleted`, `agent_archived` | D→C | Replies to delete / archive | yes | P1 | done |
 | `delete_agent_request` | C→D | Hard delete; reply `agent_deleted` | yes | P1 | done |
 | `close_items_request` | C→D | Archive agents and kill terminals together | | P2 | |
@@ -207,7 +211,7 @@ state), `0x05` restore. Slots are per socket.
 | `checkout_pr_create_request`, `checkout_pr_merge_request`, `checkout_pr_status_request`, `pull_request_timeline_request` | Pull requests | | P2 |
 | `checkout.forge.set_auto_merge.request`, `checkout.github.set_auto_merge.request` (legacy) | Auto-merge | | P2 |
 | `checkout.forge.get_check_details.request`, `checkout.github.get_check_details.request` (legacy) | CI check details | | P2 |
-| `checkout.commits.list.request`, `checkout.commits.file_diff.request` | Commit list and per-file diff | | P2 |
+| `checkout.commits.list.request`, `checkout.commits.graph.request`, `checkout.commits.get.request`, `checkout.commits.file_diff.request` | Commit list, graph, commit detail and per-file diff (`commitGraph` covers graph/get) | | P2 |
 | `branch_suggestions_request`, `validate_branch_request` | A new worktree's starting branches. Served | yes | P1 |
 | `checkout_switch_branch_request`, `checkout.rename_branch.request` | Branches | | P2 |
 | `stash_save_request`, `stash_pop_request`, `stash_list_request` | Stash | | P2 |

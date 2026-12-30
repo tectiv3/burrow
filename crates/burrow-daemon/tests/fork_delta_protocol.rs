@@ -1,6 +1,5 @@
-//! Unit 1 of the fork-delta port: the new payload shapes and handler stubs
-//! are present on the wire, advertised flags are unchanged, and requests
-//! whose handlers land later still answer `unknown_schema`.
+//! Fork-delta protocol surface: advertised feature flags, status fields and
+//! request validation on the wire.
 
 use std::time::Duration;
 
@@ -73,14 +72,6 @@ async fn server_info_and_status_report_commit_and_landed_features() {
     let (mut ws, welcome) = connect(&running).await;
     let hello = &welcome["message"]["payload"];
     assert_eq!(hello["commit"].as_str(), Some(env!("BURROW_COMMIT")));
-    for (_, flags) in burrow_protocol::server_info::PORT_GATES {
-        for flag in *flags {
-            assert!(
-                hello["features"].get(*flag).is_none(),
-                "{flag} must not be advertised yet"
-            );
-        }
-    }
     for flag in [
         "sandboxStatus",
         "usageSources",
