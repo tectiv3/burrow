@@ -28,6 +28,8 @@ futures-util.workspace = true
 gethostname.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Paseo 0.23 keeps its agents and workspaces in paseo.db; import-paseo reads it.
+rusqlite.workspace = true
 sha2.workspace = true
 time.workspace = true
 tokio.workspace = true

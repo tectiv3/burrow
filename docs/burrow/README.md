@@ -219,8 +219,13 @@ registries in memory and rewrites them on its next change, which would drop what
 added. There is no lock file to check this with, so the import cannot tell. Paseo's daemon can
 keep running: its records are only read, and it writes them atomically.
 
-What comes over, from Paseo 0.11's records (`agents/<cwd slug>/<id>.json`,
-`projects/projects.json`, `projects/workspaces.json`, `projects/workspace-labels.json`):
+What comes over: Paseo 0.23's agents and workspaces from `paseo.db` (`agents` and `workspaces`
+tables, `record_json`, archived rows included), with projects and labels from
+`projects/projects.json` and `projects/workspace-labels.json`. Older Paseo homes, and a database
+without those tables or rows, fall back to the legacy JSON files (`agents/<cwd slug>/<id>.json`,
+`projects/workspaces.json`). If `agents.migrated` or `projects/workspaces.v2.json.sqlite-migrated`
+is present but `paseo.db` is missing or unreadable, the import warns rather than returning zero
+agents and workspaces silently. Paseo's records are never written.
 
 | Paseo | Burrow |
 |---|---|
