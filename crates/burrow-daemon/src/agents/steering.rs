@@ -36,6 +36,9 @@ pub(super) enum SteerState {
     Held,
     /// Released to the inbox/provider and not yet consumed (no row yet).
     Released,
+    /// A turn-end drop whose undelivered row is recorded. Kept so a bridge
+    /// event that raced the turn end can still redeem it as delivered.
+    Undelivered,
     /// Consumed: its `user_message` row is recorded.
     Read,
 }
@@ -55,6 +58,8 @@ pub(super) struct HeldSteer {
     /// Whether the provider bridge reports release and read events for this
     /// steer (Pi's `steer_released` / `submitted_user_entry`).
     pub(super) reports_settlement: bool,
+    /// The timeline row written when a turn-end drop marked this undelivered.
+    pub(super) undelivered_row: Option<u64>,
 }
 
 impl HeldSteer {
@@ -74,6 +79,7 @@ impl HeldSteer {
             prompt: Some(prompt),
             state: SteerState::Held,
             reports_settlement: false,
+            undelivered_row: None,
         }
     }
 
@@ -123,33 +129,71 @@ pub(super) fn release_one(held: &mut VecDeque<HeldSteer>) -> Option<Prompt<Body>
     held.prompt.take()
 }
 
+/// What a Pi bridge release did to the tracked steer.
+pub(super) enum ProviderRelease {
+    /// A live steer moved to [`SteerState::Released`] and stays in waiting.
+    Released,
+    /// A turn-end undelivered tombstone was redeemed as delivered.
+    Redeemed(HeldSteer),
+}
+
 /// Pi's bridge handed a queued steer to Pi.
-pub(super) fn provider_release(held: &mut VecDeque<HeldSteer>, id: &str) -> bool {
-    let Some(held) = held
-        .iter_mut()
-        .find(|held| held.reports_settlement && held.message_id == id)
-    else {
-        return false;
-    };
-    if matches!(held.state, SteerState::Pending | SteerState::Held) {
-        held.state = SteerState::Released;
-        true
-    } else {
-        false
+pub(super) fn provider_release(
+    held: &mut VecDeque<HeldSteer>,
+    id: &str,
+) -> Option<ProviderRelease> {
+    let index = held.iter().rposition(|held| {
+        held.reports_settlement
+            && held.message_id == id
+            && matches!(
+                held.state,
+                SteerState::Pending | SteerState::Held | SteerState::Undelivered
+            )
+    })?;
+    match held[index].state {
+        SteerState::Pending | SteerState::Held => {
+            held[index].state = SteerState::Released;
+            Some(ProviderRelease::Released)
+        }
+        SteerState::Undelivered => {
+            held[index].state = SteerState::Read;
+            held[index].prompt = None;
+            let read = held[index].clone();
+            prune_tombstones(held);
+            Some(ProviderRelease::Redeemed(read))
+        }
+        _ => None,
     }
+}
+
+/// What a Pi submitted user entry did to the tracked steer.
+pub(super) struct ProviderSubmitted {
+    pub(super) steer: HeldSteer,
+    /// The row was already written as undelivered and must be amended rather
+    /// than appended.
+    pub(super) amend_undelivered: bool,
 }
 
 /// Pi stored the submitted user entry for the tracked steer `id`, settling
 /// it as read. Returns the old record for the timeline row.
-pub(super) fn provider_submitted(held: &mut VecDeque<HeldSteer>, id: &str) -> Option<HeldSteer> {
-    let index = held.iter().position(|held| {
-        held.reports_settlement && held.state == SteerState::Released && held.message_id == id
+pub(super) fn provider_submitted(
+    held: &mut VecDeque<HeldSteer>,
+    id: &str,
+) -> Option<ProviderSubmitted> {
+    let index = held.iter().rposition(|held| {
+        held.reports_settlement
+            && held.message_id == id
+            && matches!(held.state, SteerState::Released | SteerState::Undelivered)
     })?;
+    let amend_undelivered = held[index].state == SteerState::Undelivered;
     let read = held[index].clone();
     held[index].state = SteerState::Read;
     held[index].prompt = None;
-    prune_reads(held);
-    Some(read)
+    prune_tombstones(held);
+    Some(ProviderSubmitted {
+        steer: read,
+        amend_undelivered,
+    })
 }
 
 /// What a turn end did to bridge-managed steers: unreleased ones are dropped
@@ -173,7 +217,9 @@ pub(super) fn settle_provider_on_end(held: &mut VecDeque<HeldSteer>) -> Provider
         match steer.state {
             SteerState::Pending | SteerState::Held => {
                 steer.prompt = None;
-                dropped.push(steer);
+                steer.state = SteerState::Undelivered;
+                dropped.push(steer.clone());
+                kept.push_back(steer);
             }
             SteerState::Released => {
                 let seen = steer.clone();
@@ -182,11 +228,11 @@ pub(super) fn settle_provider_on_end(held: &mut VecDeque<HeldSteer>) -> Provider
                 kept.push_back(steer);
                 read.push(seen);
             }
-            SteerState::Read => kept.push_back(steer),
+            SteerState::Undelivered | SteerState::Read => kept.push_back(steer),
         }
     }
     *held = kept;
-    prune_reads(held);
+    prune_tombstones(held);
     ProviderTurnEnd { dropped, read }
 }
 
@@ -205,40 +251,41 @@ pub(super) fn take_unreleased(held: &mut VecDeque<HeldSteer>) -> Vec<HeldSteer> 
     dropped
 }
 
-/// Removes every steer still waiting (released or not) and read tombstones,
-/// for an agent that is archived or otherwise cleared.
+/// Removes every steer still waiting (released or not), leaving settled
+/// tombstones behind, for an agent that is archived or otherwise cleared.
 pub(super) fn take_all(held: &mut VecDeque<HeldSteer>) -> Vec<HeldSteer> {
     (held.drain(..))
-        .filter(|steer| steer.state != SteerState::Read)
+        .filter(|steer| !matches!(steer.state, SteerState::Read | SteerState::Undelivered))
         .collect()
 }
 
 /// A released tracked steer whose user_message row was recorded is read.
 pub(super) fn settle_read(daemon: &Daemon, agent_id: &str, state: &mut RunState, message_id: &str) {
-    let Some(held) = state
-        .held_steers
-        .iter_mut()
-        .rev()
-        .find(|held| held.message_id == message_id && held.state != SteerState::Read)
-    else {
+    let Some(held) = state.held_steers.iter_mut().rev().find(|held| {
+        held.message_id == message_id
+            && !matches!(held.state, SteerState::Read | SteerState::Undelivered)
+    }) else {
         return;
     };
     held.state = SteerState::Read;
     held.prompt = None;
-    prune_reads(&mut state.held_steers);
+    prune_tombstones(&mut state.held_steers);
     sync_waiting_steers(daemon, agent_id, &waiting_steers(&state.held_steers));
 }
 
-fn prune_reads(held: &mut VecDeque<HeldSteer>) {
-    let mut reads = held
+fn prune_tombstones(held: &mut VecDeque<HeldSteer>) {
+    let mut settled = held
         .iter()
-        .filter(|held| held.state == SteerState::Read)
+        .filter(|held| matches!(held.state, SteerState::Read | SteerState::Undelivered))
         .count();
     let mut index = 0;
-    while reads > REMEMBERED_READS && index < held.len() {
-        if held[index].state == SteerState::Read {
+    while settled > REMEMBERED_READS && index < held.len() {
+        if matches!(
+            held[index].state,
+            SteerState::Read | SteerState::Undelivered
+        ) {
             held.remove(index);
-            reads -= 1;
+            settled -= 1;
         } else {
             index += 1;
         }
@@ -282,6 +329,7 @@ pub(super) fn withdraw(
     match held[index].state {
         SteerState::Read => WithdrawResolution::Read,
         SteerState::Released => WithdrawResolution::Released,
+        SteerState::Undelivered => WithdrawResolution::NotFound,
         SteerState::Pending | SteerState::Held => {
             if !cancel_accepted() {
                 return WithdrawResolution::Refused;
@@ -292,13 +340,42 @@ pub(super) fn withdraw(
     }
 }
 
-/// Marks each dropped steer as an undelivered `user_message` row, in order.
-pub(super) fn record_undelivered(daemon: &Daemon, agent_id: &str, dropped: &[HeldSteer]) {
+/// Amends a recorded undelivered row once a late bridge event shows the
+/// steer was delivered.
+pub(super) fn amend_undelivered(daemon: &Daemon, agent_id: &str, seq: u64) {
+    daemon.apply(|store| {
+        let event = store.amend_undelivered_row(agent_id, seq);
+        ((), event.into_iter().collect())
+    });
+}
+
+/// Marks each dropped steer as an undelivered `user_message` row, in order,
+/// returning each row's seq when written.
+pub(super) fn record_undelivered(
+    daemon: &Daemon,
+    agent_id: &str,
+    dropped: &[HeldSteer],
+) -> Vec<Option<u64>> {
+    let mut rows = Vec::with_capacity(dropped.len());
     for held in dropped {
         let mut item = held.user_message.clone();
         item["undelivered"] = true.into();
-        super::record(daemon, agent_id, Some(held.turn_id.clone()), item);
+        let seq = daemon.apply(|store| {
+            let event = store.append_timeline(
+                agent_id,
+                item,
+                Some(held.turn_id.clone()),
+                crate::clock::now_iso(),
+            );
+            let seq = event.as_ref().and_then(|event| match event {
+                crate::store::StoreEvent::Timeline { row, .. } => Some(row.seq),
+                _ => None,
+            });
+            (seq, event.into_iter().collect())
+        });
+        rows.push(seq);
     }
+    rows
 }
 
 #[cfg(test)]
@@ -316,6 +393,7 @@ mod tests {
             prompt: None,
             state,
             reports_settlement: false,
+            undelivered_row: None,
         }
     }
 
@@ -379,11 +457,15 @@ mod tests {
         provider.reports_settlement = true;
         let mut list = VecDeque::from([provider]);
         assert_eq!(waiting_steers(&list).len(), 0);
-        assert!(provider_release(&mut list, "p"));
+        assert!(matches!(
+            provider_release(&mut list, "p"),
+            Some(ProviderRelease::Released)
+        ));
         assert_eq!(list[0].state, SteerState::Released);
         assert_eq!(waiting_steers(&list).len(), 1);
         let read = provider_submitted(&mut list, "p").expect("matched");
-        assert_eq!(read.state, SteerState::Released);
+        assert!(!read.amend_undelivered);
+        assert_eq!(read.steer.state, SteerState::Released);
         assert_eq!(list[0].state, SteerState::Read);
         assert_eq!(waiting_steers(&list).len(), 0);
 
@@ -403,7 +485,18 @@ mod tests {
         let settled = settle_provider_on_end(&mut list);
         assert_eq!(settled.dropped.len(), 1);
         assert_eq!(settled.read.len(), 1);
-        assert_eq!(list.len(), 2, "one read tombstone and the daemon steer");
+        assert_eq!(
+            list.len(),
+            3,
+            "dropped and read tombstones, and the daemon steer"
+        );
+        assert_eq!(
+            list.iter()
+                .find(|steer| steer.message_id == "dropped")
+                .unwrap()
+                .state,
+            SteerState::Undelivered
+        );
         assert!(release_one(&mut list).is_none());
         assert_eq!(
             list.iter()

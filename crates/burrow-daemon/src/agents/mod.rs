@@ -507,16 +507,6 @@ impl Agents {
 
 // --- snapshot helpers ---------------------------------------------------
 
-/// The control channel of an agent's live session, starting it when it is
-/// closed: controlling a run needs the provider's runtime.
-pub(crate) fn control_channel(
-    daemon: &Arc<Daemon>,
-    agent_id: &str,
-) -> Result<Option<Arc<dyn burrow_provider::SessionControl>>, String> {
-    let live = live::ensure_live(daemon, agent_id)?;
-    Ok(live.control.clone())
-}
-
 pub(crate) fn capabilities(info: &ProviderInfo) -> AgentCapabilities {
     let c = info.capabilities;
     AgentCapabilities {

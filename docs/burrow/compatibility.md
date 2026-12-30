@@ -701,8 +701,8 @@ Differences:
 - **Not served:** the background-work panel (`agent.background_work.*`) and undoing an archive.
 - **Nothing to port:** Claude's system prompt on resume (#13170, Burrow never asks for a new one),
   Claude's tools in-process (#13427, Burrow passes them in a file every version reads), replayed
-  Claude subagents (#12802, Burrow has no provider subagents), and a keyed create cut off by a
-  restart (#13262, Burrow keeps no journal of them). From 0.21.6: Codex steers shown twice
+  Claude subagents (#12802, Claude's provider subagents are not mapped), and a keyed create cut
+  off by a restart (#13262, Burrow keeps no journal of them). From 0.21.6: Codex steers shown twice
   (#13571, Burrow records a prompt itself and drops Codex's echo of it) and Pi's import titles
   (#13577, Burrow has no Pi import).
 - **Importing Paseo's state** still leaves out a label whose colour it does not know, where Paseo
@@ -1443,8 +1443,9 @@ Not tried: Paseo's apps, which read a reply's images with the same request.
 - **Interrupts.** Burrow interrupts with `cancel_queued: true`, which also withdraws
   messages still queued in the CLI. It does not withdraw single messages
   (`cancel_async_message`), which Paseo does before the CLI has started a turn.
-- **Provider subagents.** Claude's Task subagent frames are not mapped
-  (`agent.provider_subagents.*` is unanswered).
+- **Provider subagents.** Pi's subagent extension is tracked and controlled
+  through the bridge loopback channel; Claude's Task subagent frames are not
+  mapped yet.
 - **Notifications** are Paseo's (`agent-attention-policy.ts`, `push/`). A client that asked for
   them (`session.events.set_subscription.request` with `notifications: true`) and whose last
   `client_heartbeat` is under three minutes old is present. When an agent needs attention, a
@@ -1505,10 +1506,10 @@ pi files did not change after 0.12.0.
 - Paseo loads an extension of its own into pi (system prompt, MCP servers, user entry capture,
   rewind). Burrow's only registers the session's MCP servers ([above](#agent-tools-mcp)): the
   system prompt goes in with `--append-system-prompt`, and it has no rewind to offer.
-- Paseo's adapters for third-party pi extensions are not ported: `pi-ask-user`'s combined
-  question with a comment, the subagent extensions (`provider_subagent` events), the todo and
-  goal extensions, and `pi-mcp-adapter`'s tool names. Their dialogs still come through as plain
-  questions.
+- Paseo's adapters for other third-party pi extensions are not ported: `pi-ask-user`'s combined
+  question with a comment, the todo and goal extensions, and `pi-mcp-adapter`'s tool names.
+  Their dialogs still come through as plain questions. Pi's subagent extension is tracked and
+  bridge-controlled.
 - Model entries have no `metadata` (`provider`, `modelId`), and thinking options no
   `description`: the provider interface has no field for them.
 - `/compact` and `/autocompact` go to pi as typed instead of through Paseo's out-of-band handling,

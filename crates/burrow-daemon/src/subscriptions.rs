@@ -430,6 +430,17 @@ fn route_one(
         }
         (
             Subscription::Timelines { agent_ids },
+            StoreEvent::TimelineReplacement { agent_id, epoch },
+        ) if agent_ids.contains(agent_id) => Some(session(
+            "agent.timeline.replacement",
+            json!({
+                "subscriptionId": id,
+                "agentId": agent_id,
+                "epoch": epoch,
+            }),
+        )),
+        (
+            Subscription::Timelines { agent_ids },
             StoreEvent::Stream {
                 agent_id,
                 event,

@@ -224,6 +224,11 @@ enum Op {
         seq: u64,
         metrics: Vec<AgentMetric>,
     },
+    ReplaceTimeline {
+        agent_id: String,
+        epoch: String,
+        rows: Vec<Row>,
+    },
     NewTimeline {
         agent_id: String,
         epoch: String,
@@ -422,6 +427,15 @@ impl Persist {
             epoch: epoch.into(),
             seq,
             metrics,
+        });
+    }
+
+    /// Rewrites an agent's timeline under a new epoch, preserving its rows.
+    pub fn replace_timeline(&self, agent_id: &str, epoch: &str, rows: Vec<Row>) {
+        self.send(Op::ReplaceTimeline {
+            agent_id: agent_id.into(),
+            epoch: epoch.into(),
+            rows,
         });
     }
 
@@ -1399,6 +1413,29 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                 ),
                 true,
             ),
+            Op::ReplaceTimeline {
+                agent_id,
+                epoch,
+                rows,
+            } => {
+                open.remove(&agent_id);
+                unappended.remove(&agent_id);
+                let path = timeline_path(&home, &agent_id);
+                let written = (|| -> io::Result<()> {
+                    let mut bytes = serde_json::to_vec(&TimelineHeader {
+                        format: TIMELINE_FORMAT,
+                        epoch,
+                    })
+                    .map_err(io::Error::other)?;
+                    bytes.push(b'\n');
+                    for row in &rows {
+                        serde_json::to_writer(&mut bytes, row).map_err(io::Error::other)?;
+                        bytes.push(b'\n');
+                    }
+                    write_atomic(&path, &bytes, SAVE_PATIENCE)
+                })();
+                (written, false)
+            }
             Op::DeleteAgent(agent_id) => {
                 open.remove(&agent_id);
                 unappended.remove(&agent_id);
@@ -1746,6 +1783,28 @@ mod tests {
         let read = read_timeline(&path).unwrap().unwrap();
         assert_eq!(read.epoch, "epoch-1");
         assert_eq!(seqs(&read.rows), [1, 2, 3]);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_timeline_preserves_rows_under_a_new_epoch_and_keeps_appending() {
+        let home = scratch();
+        let (persist, writer, _) = Persist::open(&home).unwrap();
+        persist.new_timeline("a1", "epoch-1");
+        persist.rows("a1", vec![row(1), row(2)]);
+        persist.flush().unwrap();
+        let mut replaced = vec![row(1), row(2)];
+        replaced[0].item = json!({"type": "user_message", "messageId": "m1", "text": "fixed"});
+        persist.replace_timeline("a1", "epoch-2", replaced);
+        persist.rows("a1", vec![row(3)]);
+        persist.flush().unwrap();
+        writer.close().unwrap();
+
+        let read = read_timeline(&timeline_path(&home, "a1")).unwrap().unwrap();
+        assert_eq!(read.epoch, "epoch-2");
+        assert_eq!(seqs(&read.rows), [1, 2, 3]);
+        assert_eq!(read.rows[0].item["text"], "fixed");
+        assert!(read.rows[0].item.get("undelivered").is_none());
         fs::remove_dir_all(&home).unwrap();
     }
 

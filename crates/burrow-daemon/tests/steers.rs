@@ -1228,6 +1228,89 @@ async fn pi_bridge_queue_error_treats_steer_as_possibly_queued() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_late_events_redeem_turn_end_undelivered_row_without_duplicates() {
+    for submitted_first in [false, true] {
+        let mut h = harness_pi().await;
+        let (agent, mut cli, turn) = h.running_turn().await;
+        h.request(tracked_steer(&agent, "raced steer", "m-raced"))
+            .await;
+        h.until_agent(&agent, "waiting steer", |a| {
+            a["waitingSteers"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-raced"))
+        })
+        .await;
+
+        // Invert the real race: the turn's end arrives before the bridge's
+        // release and submitted-entry events for the steer it ran.
+        cli.complete(&turn);
+        h.until_agent(&agent, "turn ended with undelivered row", |a| {
+            a["status"] == "idle"
+                && a["waitingSteers"]
+                    .as_array()
+                    .is_none_or(|list| list.is_empty())
+        })
+        .await;
+        let entries = h.timeline(&agent).await;
+        let rows: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-raced"
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "{entries:#?}");
+        assert_eq!(rows[0]["item"]["undelivered"], json!(true));
+
+        let submitted = |cli: &mut Controller| {
+            cli.emit(ProviderEvent::SubmittedUserEntry {
+                entry: json!({
+                    "id": "entry-raced", "parentId": null,
+                    "text": "raced steer", "steerId": "m-raced"
+                }),
+            });
+        };
+        let released = |cli: &mut Controller| {
+            cli.emit(ProviderEvent::SteerReleased {
+                id: "m-raced".into(),
+            });
+        };
+        if submitted_first {
+            submitted(&mut cli);
+            released(&mut cli);
+        } else {
+            released(&mut cli);
+            submitted(&mut cli);
+        }
+        cli.emit(ProviderEvent::ModeChanged {
+            mode_id: "plan".into(),
+        });
+        h.until_agent(&agent, "late bridge events applied", |a| {
+            a["currentModeId"] == "plan" && a["status"] == "idle"
+        })
+        .await;
+
+        let entries = h.timeline(&agent).await;
+        let rows: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-raced"
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "no duplicate row: {entries:#?}");
+        assert_eq!(rows[0]["item"]["text"], "raced steer");
+        assert_ne!(rows[0]["item"]["undelivered"], json!(true));
+        assert!(
+            cli.try_command().is_none(),
+            "late bridge events must not start another turn"
+        );
+        let read = h.request(withdraw(&agent, "m-raced", "w-raced")).await;
+        assert_eq!(read["withdrawn"], false, "{read}");
+        assert_eq!(read["reason"], "read", "{read}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pi_stop_sends_steer_clear_and_records_one_undelivered_row() {
     let mut h = harness_pi().await;
     let (agent, mut cli, turn) = h.running_turn().await;

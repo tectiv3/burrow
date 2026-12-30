@@ -2,6 +2,7 @@
 //! the shared accepted/error + ok envelope, live capability refresh and
 //! `unsupported_version` propagation.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +93,7 @@ impl SessionControl for TestControl {
 struct ControlProvider {
     id: String,
     control: Option<Arc<TestControl>>,
+    starts: Arc<AtomicUsize>,
 }
 
 impl Provider for ControlProvider {
@@ -113,6 +115,7 @@ impl Provider for ControlProvider {
     }
 
     fn start(&self, _spec: SessionSpec) -> Result<Session, ProviderError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
         let (commands, mut received) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -140,20 +143,33 @@ struct Harness {
     client: Client,
     cwd: std::path::PathBuf,
     control: Arc<TestControl>,
+    starts: Arc<AtomicUsize>,
 }
 
 async fn harness() -> Harness {
+    harness_in(None).await
+}
+
+async fn harness_in(home: Option<std::path::PathBuf>) -> Harness {
     let cwd = std::env::temp_dir().join(format!("burrow-control-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&cwd).unwrap();
-    let daemon = Daemon::new(Config::ephemeral());
+    let mut config = Config::ephemeral();
+    config.home = home;
+    let daemon = match config.home.clone() {
+        Some(_) => Daemon::open(config).expect("open"),
+        None => Daemon::new(config),
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
     let control = Arc::new(TestControl::new());
     daemon.agents.register(Arc::new(ControlProvider {
         id: "control".into(),
         control: Some(control.clone()),
+        starts: starts.clone(),
     }));
     daemon.agents.register(Arc::new(ControlProvider {
         id: "nocontrol".into(),
         control: None,
+        starts: starts.clone(),
     }));
     daemon.agents.register(Arc::new(EchoProvider::default()));
     let running = start(daemon.clone()).await.expect("start");
@@ -166,6 +182,7 @@ async fn harness() -> Harness {
         client,
         cwd,
         control,
+        starts,
     }
 }
 
@@ -586,6 +603,40 @@ async fn control_refusal_codes_and_provider_refusals_use_the_shared_envelope() {
     assert!(unknown.get("code").is_none());
     assert_eq!(unknown["error"], "Agent not found: nope");
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_on_stored_closed_parent_is_refused_without_spawning_a_session() {
+    let home = std::env::temp_dir().join(format!("burrow-control-home-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let parent;
+    {
+        let mut h = harness_in(Some(home.clone())).await;
+        parent = h.create("control").await;
+        h.row(&parent, "sub-1", "control", Some("run-1"));
+        assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+        h.stop().await;
+    }
+
+    let mut h = harness_in(Some(home.clone())).await;
+    assert!(!h.daemon.agents.is_live(&parent));
+    assert_eq!(h.starts.load(Ordering::SeqCst), 0);
+    let refused = h.control(&parent, "sub-1", "stop").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["accepted"], false, "{refused}");
+    assert_eq!(refused["code"], "no_control_channel", "{refused}");
+    assert_eq!(
+        refused["reason"],
+        "Provider 'control' does not expose subagent controls."
+    );
+    assert_eq!(
+        h.starts.load(Ordering::SeqCst),
+        0,
+        "control request must not restore the provider session"
+    );
+    assert!(!h.daemon.agents.is_live(&parent));
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

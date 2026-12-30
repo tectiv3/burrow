@@ -283,6 +283,11 @@ pub enum StoreEvent {
         epoch: String,
         row: Row,
     },
+    /// The timeline was rebuilt under a new epoch; subscribers refetch it.
+    TimelineReplacement {
+        agent_id: String,
+        epoch: String,
+    },
     /// A live `agent_stream` event without a seq: `turn_started`,
     /// `turn_completed`, `thread_started`, `permission_requested`, ...
     Stream {
@@ -1475,6 +1480,24 @@ impl Store {
             agent_id: agent_id.to_string(),
             epoch: timeline.epoch.clone(),
             row,
+        })
+    }
+
+    /// Amends a turn-end undelivered row once a late bridge event redeems
+    /// it, bumping the timeline epoch so clients reload the corrected row
+    /// rather than keeping the false undelivered entry.
+    pub fn amend_undelivered_row(&mut self, agent_id: &str, seq: u64) -> Option<StoreEvent> {
+        let timeline = self.timelines.get_mut(agent_id)?;
+        timeline.clear_undelivered(seq)?;
+        let epoch = ids::generation();
+        timeline.set_epoch(epoch.clone());
+        let rows = timeline.rows().to_vec();
+        if let Some(persist) = &self.persist {
+            persist.replace_timeline(agent_id, &epoch, rows);
+        }
+        Some(StoreEvent::TimelineReplacement {
+            agent_id: agent_id.to_string(),
+            epoch,
         })
     }
 
