@@ -891,6 +891,31 @@ async fn closing_the_client_cancels_pending_requests() {
     );
 }
 
+#[test]
+fn bridge_event_parses_submitted_user_entry_steer_id() {
+    let inside = serde_json::json!({
+        "type": "submitted_user_entry",
+        "entry": {"id": "e1", "text": "hello", "steerId": "m1"}
+    });
+    assert_eq!(
+        BridgeEvent::parse(&inside),
+        BridgeEvent::SubmittedUserEntry {
+            entry: serde_json::json!({"id": "e1", "text": "hello", "steerId": "m1"})
+        }
+    );
+    let outside = serde_json::json!({
+        "type": "submitted_user_entry",
+        "entry": {"id": "e2", "text": "hello"},
+        "steerId": "m2"
+    });
+    assert_eq!(
+        BridgeEvent::parse(&outside),
+        BridgeEvent::SubmittedUserEntry {
+            entry: serde_json::json!({"id": "e2", "text": "hello", "steerId": "m2"})
+        }
+    );
+}
+
 #[tokio::test]
 async fn steering_ops_send_the_pi_control_payloads() {
     let handler = json_handler(|request| {
@@ -935,4 +960,51 @@ fn default_timeouts_match_paseo() {
     assert_eq!(timeouts.event_reconnect, Duration::from_millis(1000));
     assert_eq!(timeouts.discovery_wait, Duration::from_millis(500));
     assert_eq!(timeouts.discovery_poll, Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn steering_ops_report_refusals_and_request_errors() {
+    let status = Arc::new(Mutex::new(200u16));
+    let body = Arc::new(Mutex::new(json!({"queued": false}).to_string()));
+    let handler: Handler = {
+        let status = status.clone();
+        let body = body.clone();
+        Arc::new(move |_request: Request, stream: TcpStream| {
+            let status = status.clone();
+            let body = body.clone();
+            Box::pin(async move {
+                let status = *status.lock().unwrap();
+                let body = body.lock().unwrap().clone();
+                respond_raw_json(stream, status, &body).await;
+            })
+        })
+    };
+    let server = FakeServer::start(handler, "token").await;
+    let client = server.client();
+
+    assert!(!client.steer_queue("m1", "hello", &[]).await.unwrap());
+    *body.lock().unwrap() = json!({"withdrawn": false}).to_string();
+    assert!(!client.steer_withdraw("m1").await.unwrap());
+    *body.lock().unwrap() = json!({"ok": true}).to_string();
+    assert!(client.steer_queue("m1", "hello", &[]).await.is_err());
+    assert!(client.steer_withdraw("m1").await.is_err());
+    assert!(client.steer_clear().await.is_err());
+    *body.lock().unwrap() = json!({"cleared": true}).to_string();
+    assert!(client.steer_clear().await.unwrap());
+
+    *status.lock().unwrap() = 500;
+    *body.lock().unwrap() = json!({"error": "bridge exploded"}).to_string();
+    let error = client.steer_queue("m1", "hello", &[]).await.unwrap_err();
+    assert_eq!(
+        error,
+        ControlError::Request {
+            status: 500,
+            message: "bridge exploded".into()
+        }
+    );
+    let error = client.steer_withdraw("m1").await.unwrap_err();
+    assert!(matches!(
+        &error,
+        ControlError::Request { message, .. } if message == "bridge exploded"
+    ));
 }

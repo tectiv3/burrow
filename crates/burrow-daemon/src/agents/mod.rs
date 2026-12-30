@@ -104,13 +104,14 @@ pub(crate) use switch::recover_all as recover_switches;
 pub(crate) use switch::sent as switch_sent;
 
 /// What withdrawing a tracked steer did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SteerWithdrawOutcome {
     Withdrawn,
     Read,
     Released,
     Refused,
     NotFound,
+    Error(String),
 }
 
 /// Withdraws the held tracked steer `message_id` for `agent_id`, syncing the
@@ -126,16 +127,29 @@ pub(crate) async fn withdraw_steer(
     // A provider with its own steer queue decides whether the cancel is
     // accepted; without one the daemon's hold can always drop the steer.
     // An error from the control channel keeps the steer rather than dropping
-    // it silently, so the sender sees it still waiting.
-    let cancel_accepted = match cell.tracked_steer_state(message_id) {
-        Some(steering::SteerState::Held) => {
+    // it silently, so the sender sees it still waiting and why.
+    let cancel = match cell.tracked_steer_state(message_id) {
+        Some(steering::SteerState::Held | steering::SteerState::Pending) => {
             let control = cell.session().and_then(|live| live.control.clone());
             match control {
-                Some(control) => control.steer_withdraw(message_id).await.unwrap_or(false),
-                None => true,
+                Some(control) => match control.steer_withdraw(message_id).await {
+                    Ok(accepted) => Ok(accepted),
+                    Err(error) => Err(error),
+                },
+                None => Ok(true),
             }
         }
-        _ => true,
+        _ => Ok(true),
+    };
+    let cancel_accepted = match cancel {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            return match cell.tracked_steer_state(message_id) {
+                Some(steering::SteerState::Read) => SteerWithdrawOutcome::Read,
+                Some(steering::SteerState::Released) => SteerWithdrawOutcome::Released,
+                _ => SteerWithdrawOutcome::Error(error),
+            };
+        }
     };
     match cell.withdraw_tracked_steer(
         message_id,

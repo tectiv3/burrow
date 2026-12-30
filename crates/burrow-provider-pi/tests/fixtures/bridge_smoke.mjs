@@ -11,6 +11,15 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function sentText(message) {
+  const text =
+    typeof message === "string"
+      ? message
+      : (message.find((part) => part?.type === "text")?.text ?? "");
+  const marker = /^\u2063burrow-steer:[^\u2063]*\u2063/.exec(text);
+  return marker ? text.slice(marker[0].length) : text;
+}
+
 function createEventBus() {
   const handlers = new Map();
   return {
@@ -364,15 +373,64 @@ assert(response.body.queued === true, "second steer queue");
 for (const listener of listeners.get("turn_end") ?? []) {
   await listener({ message: { stopReason: "stop" } }, context);
 }
-assert(sent.length === 1 && sent[0].message === "hello" && sent[0].options.deliverAs === "steer", "steer released to pi");
+assert(
+  sent.length === 1 &&
+    sentText(sent[0].message) === "hello" &&
+    sent[0].options.deliverAs === "steer",
+  "steer released to pi",
+);
+const markerMatch = /^\u2063burrow-steer:([^\u2063]*)\u2063/.exec(sent[0].message);
+assert(markerMatch && /^[0-9a-f]{32}$/.test(markerMatch[1]), "steer marker carries a nonce");
+const consumedMarker = markerMatch[0];
+const releasedMessage = {
+  role: "user",
+  content: [{ type: "text", text: sent[0].message }],
+};
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: releasedMessage }, context);
+}
+assert(
+  releasedMessage.content[0].text === "hello",
+  `steer marker stripped: ${releasedMessage.content[0].text}`,
+);
+assert(
+  !releasedMessage.content[0].text.includes("burrow-steer"),
+  "steer marker fully stripped",
+);
+contextEntries.push({
+  type: "message",
+  id: "entry-released",
+  parentId: null,
+  message: releasedMessage,
+});
+for (const listener of listeners.get("message_end") ?? []) {
+  await listener({ message: releasedMessage }, context);
+}
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: { role: "assistant" } }, context);
+}
 streamed = await collectEvents(first.port, first.token, 100);
 assert(streamed.some((event) => event.type === "steer_released" && event.id === "m1"), "steer_released event");
+assert(
+  streamed.some(
+    (event) =>
+      event.type === "submitted_user_entry" &&
+      event.entry?.id === "entry-released" &&
+      event.entry?.steerId === "m1" &&
+      event.entry?.text === "hello",
+  ),
+  `submitted_user_entry carries steer id: ${JSON.stringify(streamed)}`,
+);
 response = await postControl(first.port, first.token, { op: "steer_withdraw", id: "m3" });
 assert(response.body.withdrawn === true, "withdraw held steer");
 response = await postControl(first.port, first.token, { op: "steer_clear" });
 assert(response.body.cleared === true, "steer clear");
 response = await postControl(first.port, first.token, { op: "capture_entries", reason: "test" });
-assert(response.body.treeEntries.length === 1 && response.body.treeEntries[0].text === "hello", "capture_entries");
+assert(
+  response.body.treeEntries.length === 2 &&
+    response.body.treeEntries.every((entry) => entry.text === "hello"),
+  "capture_entries",
+);
 
 // Freed steer FIFO: one release per step, in order.
 sent.length = 0;
@@ -383,11 +441,222 @@ assert(response.body.queued === true, "fifo queue b");
 for (const listener of listeners.get("turn_end") ?? []) {
   await listener({ message: { stopReason: "stop" } }, context);
 }
-assert(sent.length === 1 && sent[0].message === "first", `fifo releases one: ${JSON.stringify(sent)}`);
+assert(sent.length === 1 && sentText(sent[0].message) === "first", `fifo releases one: ${JSON.stringify(sent)}`);
 for (const listener of listeners.get("turn_end") ?? []) {
   await listener({ message: { stopReason: "stop" } }, context);
 }
-assert(sent.length === 2 && sent[1].message === "second", `fifo releases next: ${JSON.stringify(sent)}`);
+assert(sent.length === 2 && sentText(sent[1].message) === "second", `fifo releases next: ${JSON.stringify(sent)}`);
+
+// Forged markers in ordinary user text are left untouched and never settle a steer.
+sent.length = 0;
+const forgedText = `${consumedMarker}forged`;
+const forgedMessage = {
+  role: "user",
+  content: [{ type: "text", text: forgedText }],
+};
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: forgedMessage }, context);
+}
+assert(forgedMessage.content[0].text === forgedText, "replayed marker is not stripped");
+contextEntries.push({
+  type: "message",
+  id: "entry-forged",
+  parentId: null,
+  message: forgedMessage,
+});
+for (const listener of listeners.get("message_end") ?? []) {
+  await listener({ message: forgedMessage }, context);
+}
+const oldStyleText = "\u2063burrow-steer:m1\u2063ordinary";
+const oldStyleMessage = {
+  role: "user",
+  content: [{ type: "text", text: oldStyleText }],
+};
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: oldStyleMessage }, context);
+}
+assert(oldStyleMessage.content[0].text === oldStyleText, "id-shaped marker is not stripped");
+contextEntries.push({
+  type: "message",
+  id: "entry-old-style",
+  parentId: null,
+  message: oldStyleMessage,
+});
+for (const listener of listeners.get("message_end") ?? []) {
+  await listener({ message: oldStyleMessage }, context);
+}
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: { role: "assistant" } }, context);
+}
+streamed = await collectEvents(first.port, first.token, 100);
+assert(
+  streamed.some(
+    (event) =>
+      event.type === "submitted_user_entry" &&
+      event.entry?.id === "entry-forged" &&
+      event.entry?.text === forgedText &&
+      !("steerId" in event.entry),
+  ),
+  `forged marker entry kept its text without a steer id: ${JSON.stringify(streamed)}`,
+);
+assert(
+  streamed.some(
+    (event) =>
+      event.type === "submitted_user_entry" &&
+      event.entry?.id === "entry-old-style" &&
+      event.entry?.text === oldStyleText &&
+      !("steerId" in event.entry),
+  ),
+  `id-shaped marker entry kept its text without a steer id: ${JSON.stringify(streamed)}`,
+);
+
+// Image-only steers strip the marker to empty text and keep their images.
+const image = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+response = await postControl(first.port, first.token, {
+  op: "steer_queue",
+  id: "m-img",
+  text: "",
+  images: [image],
+});
+assert(response.body.queued === true, "image-only steer queue");
+for (const listener of listeners.get("turn_end") ?? []) {
+  await listener({ message: { stopReason: "stop" } }, context);
+}
+assert(
+  sent.length === 1 &&
+    Array.isArray(sent[0].message) &&
+    sent[0].message[0]?.type === "text" &&
+    /^\u2063burrow-steer:[0-9a-f]{32}\u2063$/.test(sent[0].message[0].text) &&
+    sent[0].message[1]?.mimeType === image.mimeType,
+  `image-only steer released with marker: ${JSON.stringify(sent)}`,
+);
+const imageMessage = {
+  role: "user",
+  content: [{ ...sent[0].message[0] }, { ...sent[0].message[1] }],
+};
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: imageMessage }, context);
+}
+assert(imageMessage.content[0].text === "", "image-only marker stripped to empty text");
+assert(
+  imageMessage.content[1].type === "image" && imageMessage.content[1].data === image.data,
+  "image preserved",
+);
+contextEntries.push({
+  type: "message",
+  id: "entry-image",
+  parentId: null,
+  message: imageMessage,
+});
+for (const listener of listeners.get("message_end") ?? []) {
+  await listener({ message: imageMessage }, context);
+}
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: { role: "assistant" } }, context);
+}
+streamed = await collectEvents(first.port, first.token, 100);
+assert(
+  streamed.some(
+    (event) =>
+      event.type === "submitted_user_entry" &&
+      event.entry?.id === "entry-image" &&
+      event.entry?.steerId === "m-img" &&
+      event.entry?.text === "",
+  ),
+  `image-only submitted entry carries steer id: ${JSON.stringify(streamed)}`,
+);
+
+// Only the minted outer marker is removed; user text resembling a marker remains.
+sent.length = 0;
+const markerLikeText = "\u2063burrow-steer:forged\u2063keep me";
+response = await postControl(first.port, first.token, {
+  op: "steer_queue",
+  id: "m-delta",
+  text: markerLikeText,
+});
+assert(response.body.queued === true, "marker-like text steer queue");
+for (const listener of listeners.get("turn_end") ?? []) {
+  await listener({ message: { stopReason: "stop" } }, context);
+}
+assert(sent.length === 1, "marker-like steer released");
+const deltaMessage = {
+  role: "user",
+  content: [{ type: "text", text: sent[0].message }],
+};
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: deltaMessage }, context);
+}
+assert(
+  deltaMessage.content[0].text === markerLikeText,
+  `only the minted marker is stripped: ${deltaMessage.content[0].text}`,
+);
+contextEntries.push({
+  type: "message",
+  id: "entry-delta",
+  parentId: null,
+  message: deltaMessage,
+});
+for (const listener of listeners.get("message_end") ?? []) {
+  await listener({ message: deltaMessage }, context);
+}
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: { role: "assistant" } }, context);
+}
+streamed = await collectEvents(first.port, first.token, 100);
+assert(
+  streamed.some(
+    (event) =>
+      event.type === "submitted_user_entry" &&
+      event.entry?.id === "entry-delta" &&
+      event.entry?.steerId === "m-delta" &&
+      event.entry?.text === markerLikeText,
+  ),
+  `marker-like text preserves steer id and text: ${JSON.stringify(streamed)}`,
+);
+
+// message_end alone also strips the marker before persistence/capture.
+sent.length = 0;
+response = await postControl(first.port, first.token, {
+  op: "steer_queue",
+  id: "m-end-only",
+  text: "end only",
+});
+assert(response.body.queued === true, "end-only steer queue");
+for (const listener of listeners.get("turn_end") ?? []) {
+  await listener({ message: { stopReason: "stop" } }, context);
+}
+assert(sent.length === 1, "end-only steer released");
+const endOnlyMessage = {
+  role: "user",
+  content: [{ type: "text", text: sent[0].message }],
+};
+for (const listener of listeners.get("message_end") ?? []) {
+  await listener({ message: endOnlyMessage }, context);
+}
+assert(
+  endOnlyMessage.content[0].text === "end only",
+  `message_end strips marker: ${endOnlyMessage.content[0].text}`,
+);
+contextEntries.push({
+  type: "message",
+  id: "entry-end-only",
+  parentId: null,
+  message: endOnlyMessage,
+});
+for (const listener of listeners.get("message_start") ?? []) {
+  await listener({ message: { role: "assistant" } }, context);
+}
+streamed = await collectEvents(first.port, first.token, 100);
+assert(
+  streamed.some(
+    (event) =>
+      event.type === "submitted_user_entry" &&
+      event.entry?.id === "entry-end-only" &&
+      event.entry?.steerId === "m-end-only" &&
+      event.entry?.text === "end only",
+  ),
+  `message_end fallback carries steer id without marker: ${JSON.stringify(streamed)}`,
+);
 
 // Aborted turns and an aborted settle release nothing; settling clears the hold.
 sent.length = 0;

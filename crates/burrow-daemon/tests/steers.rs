@@ -7,8 +7,11 @@ use std::time::Duration;
 
 use burrow_daemon::{Config, Daemon, Running, start};
 use burrow_protocol::barrier::Barriers;
-use burrow_provider::controlled::{ControlledProvider, Controller, Sessions};
+use burrow_provider::controlled::{
+    ControlledProvider, ControlledSteer, ControlledSteerCall, Controller, Sessions,
+};
 use burrow_provider::metrics::AgentMetric;
+use burrow_provider::{ProviderEvent, SteerAnswer};
 use paseo_client::{Client, ConnState, Event, EventReceiver};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -21,6 +24,8 @@ struct Harness {
     client: Client,
     events: EventReceiver,
     sessions: Sessions,
+    provider: String,
+    steer_control: ControlledSteer,
     cwd: PathBuf,
     barriers: Barriers,
 }
@@ -34,11 +39,18 @@ async fn harness_with(config: Config) -> Harness {
     harness_provider(config, controlled, sessions).await
 }
 
+async fn harness_pi() -> Harness {
+    let (controlled, sessions) = ControlledProvider::new("pi");
+    harness_provider(Config::ephemeral(), controlled, sessions).await
+}
+
 async fn harness_provider(
     config: Config,
     controlled: ControlledProvider,
     sessions: Sessions,
 ) -> Harness {
+    let provider = controlled.id().to_string();
+    let steer_control = controlled.steer_control();
     let cwd =
         std::env::temp_dir().join(format!("burrow-steers-{}", burrow_daemon::ids::agent_id()));
     std::fs::create_dir_all(&cwd).unwrap();
@@ -66,6 +78,8 @@ async fn harness_provider(
         client,
         events,
         sessions,
+        provider,
+        steer_control,
         cwd,
         barriers,
     }
@@ -77,7 +91,7 @@ impl Harness {
     }
 
     async fn create(&self, model: Option<&str>) -> String {
-        let mut config = json!({"provider": "controlled", "cwd": self.cwd.to_string_lossy()});
+        let mut config = json!({"provider": self.provider, "cwd": self.cwd.to_string_lossy()});
         if let Some(model) = model {
             config["model"] = model.into();
         }
@@ -138,6 +152,25 @@ impl Harness {
         .await
         .unwrap_or_else(|_| panic!("no {what} within {WAIT:?}; saw {seen:#?}"));
         seen
+    }
+
+    async fn until_steer_calls(
+        &self,
+        what: &str,
+        holds: impl Fn(&[ControlledSteerCall]) -> bool,
+    ) -> Vec<ControlledSteerCall> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let calls = self.steer_control.calls();
+            if holds(&calls) {
+                return calls;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what}: not within 5s; calls {calls:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn running_turn(&mut self) -> (String, Controller, String) {
@@ -936,4 +969,931 @@ async fn a_send_forwards_uploaded_image_attachments_to_the_provider() {
     running.shutdown().await;
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_tracked_steer_release_and_submitted_entry_settle_withdraw_reasons() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    let reply = h.request(tracked_steer(&agent, "pi steer", "m-pi")).await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["disposition"], "queued", "{reply}");
+    h.until_steer_calls("bridge queue", |calls| {
+        matches!(
+            calls,
+            [ControlledSteerCall::Queue { id, text, .. }]
+                if id == "m-pi" && text == "pi steer"
+        )
+    })
+    .await;
+    h.until_agent(&agent, "waiting pi steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-pi"))
+    })
+    .await;
+    assert!(
+        cli.try_command().is_none(),
+        "daemon must not send a bridge-managed steer to Pi"
+    );
+
+    let before = h.fetch(&agent).await["updatedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cli.emit(ProviderEvent::SteerReleased { id: "m-pi".into() });
+    h.until_agent(&agent, "release applied", |a| {
+        a["updatedAt"]
+            .as_str()
+            .is_some_and(|updated| updated > before.as_str())
+    })
+    .await;
+    let released = h.request(withdraw(&agent, "m-pi", "w-released")).await;
+    assert_eq!(released["withdrawn"], false, "{released}");
+    assert_eq!(released["reason"], "released", "{released}");
+    assert_eq!(released["error"], Value::Null, "{released}");
+
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({"id": "entry-1", "parentId": null, "text": "pi steer", "steerId": "m-pi"}),
+    });
+    h.until_agent(&agent, "read clears waiting", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-pi"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["text"], "pi steer");
+    assert_ne!(rows[0]["item"]["undelivered"], json!(true));
+
+    let read = h.request(withdraw(&agent, "m-pi", "w-read")).await;
+    assert_eq!(read["withdrawn"], false, "{read}");
+    assert_eq!(read["reason"], "read", "{read}");
+    assert_eq!(
+        h.steer_control.calls().len(),
+        1,
+        "no bridge withdraw was sent"
+    );
+
+    cli.complete(&turn);
+    h.until_agent(&agent, "turn ended", |a| a["status"] == "idle")
+        .await;
+    assert!(
+        cli.try_command().is_none(),
+        "the daemon must not release a Pi bridge steer at turn end"
+    );
+    assert_eq!(h.steer_control.calls().len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_refusal_and_error_map_to_withdraw_reasons() {
+    let mut h = harness_pi().await;
+    let (agent, _cli, _turn) = h.running_turn().await;
+    h.request(tracked_steer(&agent, "refuse me", "m-ref")).await;
+    h.until_agent(&agent, "waiting steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-ref"))
+    })
+    .await;
+
+    h.steer_control.withdraw_result(Ok(false));
+    let refused = h.request(withdraw(&agent, "m-ref", "w-refused")).await;
+    assert_eq!(refused["withdrawn"], false, "{refused}");
+    assert_eq!(refused["reason"], "refused", "{refused}");
+    assert_eq!(refused["error"], Value::Null, "{refused}");
+    h.until_agent(&agent, "refused stays waiting", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-ref"))
+    })
+    .await;
+
+    h.steer_control.withdraw_result(Err("bridge down".into()));
+    let error = h.request(withdraw(&agent, "m-ref", "w-error")).await;
+    assert_eq!(error["withdrawn"], false, "{error}");
+    assert_eq!(error["reason"], "error", "{error}");
+    assert_eq!(error["error"], "bridge down", "{error}");
+    h.until_agent(&agent, "error stays waiting", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-ref"))
+    })
+    .await;
+
+    h.steer_control.withdraw_result(Ok(true));
+    let withdrawn = h.request(withdraw(&agent, "m-ref", "w-ok")).await;
+    assert_eq!(withdrawn["withdrawn"], true, "{withdrawn}");
+    assert!(withdrawn.get("reason").is_none(), "{withdrawn}");
+    h.until_agent(&agent, "withdrawn clears waiting", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    let missing = h.request(withdraw(&agent, "m-ref", "w-missing")).await;
+    assert_eq!(missing["withdrawn"], false, "{missing}");
+    assert_eq!(missing["reason"], "not_found", "{missing}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_queue_false_falls_back_to_immediate_steer() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    h.steer_control.queue_result(Ok(false));
+    let address = h.running.local_addr.to_string();
+    let agent_id = agent.clone();
+    let request = json!({
+        "type": "send_agent_message_request", "agentId": agent_id,
+        "text": "fallback steer", "messageId": "m-fallback",
+        "activeTurnBehavior": "steer", "trackSteer": true
+    });
+    let send = tokio::spawn(async move {
+        let client = Client::connect(paseo_client::Config::new(
+            address,
+            paseo_client::generate_client_id(),
+        ));
+        client.request(request).await.expect("send")
+    });
+    let steering = cli.steer().await;
+    assert_eq!(steering.message_id, "m-fallback");
+    assert_eq!(steering.text, "fallback steer");
+    cli.steered("m-fallback", SteerAnswer::Joined);
+    let reply = timeout(WAIT, send).await.unwrap().unwrap();
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["disposition"], "steered", "{reply}");
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty()),
+        "{snapshot}"
+    );
+    assert_eq!(
+        h.steer_control.calls(),
+        vec![ControlledSteerCall::Queue {
+            id: "m-fallback".into(),
+            text: "fallback steer".into(),
+            images: 0
+        }]
+    );
+    cli.complete(&turn);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_queue_error_treats_steer_as_possibly_queued() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    h.steer_control
+        .queue_result(Err("request timed out".into()));
+    let reply = h
+        .request(tracked_steer(&agent, "ambiguous steer", "m-ambiguous"))
+        .await;
+    assert_eq!(reply["accepted"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("request timed out")),
+        "{reply}"
+    );
+    assert!(
+        cli.try_command().is_none(),
+        "an ambiguous queue error fell back to an immediate steer"
+    );
+    let entries = h.timeline(&agent).await;
+    assert!(
+        !entries.iter().any(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-ambiguous"
+        }),
+        "ambiguous queue error admitted the steer into the inbox: {entries:#?}"
+    );
+
+    // The bridge may have queued it before the response was lost: its later
+    // events still settle the reserved steer once, with no inbox duplicate.
+    cli.emit(ProviderEvent::SteerReleased {
+        id: "m-ambiguous".into(),
+    });
+    h.until_agent(&agent, "ambiguous steer released", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-ambiguous"))
+    })
+    .await;
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({
+            "id": "entry-ambiguous", "parentId": null,
+            "text": "ambiguous steer", "steerId": "m-ambiguous"
+        }),
+    });
+    h.until_agent(&agent, "ambiguous steer settled", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    assert!(
+        cli.try_command().is_none(),
+        "ambiguous queue error later reached the provider directly"
+    );
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-ambiguous"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["text"], "ambiguous steer");
+    assert_ne!(rows[0]["item"]["undelivered"], json!(true));
+    assert_eq!(
+        h.steer_control.calls(),
+        vec![ControlledSteerCall::Queue {
+            id: "m-ambiguous".into(),
+            text: "ambiguous steer".into(),
+            images: 0
+        }]
+    );
+    cli.complete(&turn);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_stop_sends_steer_clear_and_records_one_undelivered_row() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    h.request(tracked_steer(&agent, "never delivered", "m-pi-drop"))
+        .await;
+    h.until_agent(&agent, "waiting steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-pi-drop"))
+    })
+    .await;
+    let stop = tokio::spawn({
+        let address = h.running.local_addr.to_string();
+        let agent = agent.clone();
+        async move {
+            let client = Client::connect(paseo_client::Config::new(
+                address,
+                paseo_client::generate_client_id(),
+            ));
+            client
+                .request(json!({
+                    "type": "cancel_agent_request", "agentId": agent,
+                    "requestId": "stop-pi"
+                }))
+                .await
+                .expect("cancel")
+        }
+    });
+    let interrupt = cli.interrupt().await;
+    assert_eq!(interrupt.as_deref(), Some(turn.as_str()));
+    h.until_steer_calls("bridge steer_clear", |calls| {
+        calls
+            .iter()
+            .any(|call| matches!(call, ControlledSteerCall::Clear))
+    })
+    .await;
+    cli.canceled(&turn);
+    let stopped = timeout(WAIT, stop).await.unwrap().unwrap();
+    assert_eq!(stopped["error"], Value::Null, "{stopped}");
+    h.until_agent(&agent, "waiting clears", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-pi-drop"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["undelivered"], json!(true));
+
+    // Late bridge events for the dropped steer must not add a second row or
+    // bring it back into waitingSteers.
+    cli.emit(ProviderEvent::SteerReleased {
+        id: "m-pi-drop".into(),
+    });
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({"id": "entry-late", "parentId": null, "text": "never delivered", "steerId": "m-pi-drop"}),
+    });
+    cli.emit(ProviderEvent::ModeChanged {
+        mode_id: "plan".into(),
+    });
+    h.until_agent(&agent, "late events settled", |a| {
+        a["currentModeId"] == "plan"
+    })
+    .await;
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-pi-drop"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty()),
+        "{snapshot}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_turn_end_settles_released_as_read_and_drops_unreleased() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    h.request(tracked_steer(&agent, "released steer", "m-released"))
+        .await;
+    h.until_agent(&agent, "waiting released steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-released"))
+    })
+    .await;
+    let before = h.fetch(&agent).await["updatedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cli.emit(ProviderEvent::SteerReleased {
+        id: "m-released".into(),
+    });
+    h.until_agent(&agent, "release applied", |a| {
+        a["updatedAt"]
+            .as_str()
+            .is_some_and(|updated| updated > before.as_str())
+    })
+    .await;
+    cli.complete(&turn);
+    h.until_agent(&agent, "first turn ended", |a| a["status"] == "idle")
+        .await;
+    assert!(
+        cli.try_command().is_none(),
+        "the daemon must not release a Pi bridge steer at turn end"
+    );
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-released"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_ne!(rows[0]["item"]["undelivered"], json!(true));
+    let read = h.request(withdraw(&agent, "m-released", "w-read")).await;
+    assert_eq!(read["reason"], "read", "{read}");
+
+    let sent = h.request(person(&agent, "second turn", "m-second")).await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    let second = cli.prompt().await;
+    cli.started(&second.turn_id);
+    h.request(tracked_steer(&agent, "held steer", "m-held"))
+        .await;
+    h.until_agent(&agent, "waiting held steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-held"))
+    })
+    .await;
+    cli.complete(&second.turn_id);
+    h.until_agent(&agent, "second turn ended", |a| {
+        a["status"] == "idle"
+            && a["waitingSteers"]
+                .as_array()
+                .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    assert!(cli.try_command().is_none(), "nothing released for m-held");
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-held"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["undelivered"], json!(true));
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_submitted_entry_ignores_ordinary_text_collisions() {
+    let mut h = harness_pi().await;
+    let (agent, cli, turn) = h.running_turn().await;
+    h.request(tracked_steer(&agent, "same text", "m-pi")).await;
+    h.until_agent(&agent, "waiting pi steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-pi"))
+    })
+    .await;
+
+    // Pi reports every user message, not only tracked steers.
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({"id": "ordinary-held", "parentId": null, "text": "same text"}),
+    });
+    cli.emit(ProviderEvent::ModeChanged {
+        mode_id: "plan".into(),
+    });
+    h.until_agent(&agent, "held collision processed", |a| {
+        a["currentModeId"] == "plan"
+    })
+    .await;
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-pi")),
+        "held steer was falsely settled: {snapshot}"
+    );
+    let entries = h.timeline(&agent).await;
+    assert!(
+        !entries.iter().any(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-pi"
+        }),
+        "{entries:#?}"
+    );
+
+    let before = h.fetch(&agent).await["updatedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cli.emit(ProviderEvent::SteerReleased { id: "m-pi".into() });
+    h.until_agent(&agent, "release applied", |a| {
+        a["updatedAt"]
+            .as_str()
+            .is_some_and(|updated| updated > before.as_str())
+    })
+    .await;
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({"id": "ordinary-released", "parentId": null, "text": "same text"}),
+    });
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({
+            "id": "wrong-steer", "parentId": null, "text": "same text",
+            "steerId": "m-other"
+        }),
+    });
+    cli.emit(ProviderEvent::ModeChanged {
+        mode_id: "default".into(),
+    });
+    h.until_agent(&agent, "released collision processed", |a| {
+        a["currentModeId"] == "default"
+    })
+    .await;
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-pi")),
+        "released steer was falsely settled: {snapshot}"
+    );
+
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({
+            "id": "real-entry", "parentId": null, "text": "same text",
+            "steerId": "m-pi"
+        }),
+    });
+    h.until_agent(&agent, "real entry settles", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-pi"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["text"], "same text");
+    assert_ne!(rows[0]["item"]["undelivered"], json!(true));
+    let read = h.request(withdraw(&agent, "m-pi", "w-read")).await;
+    assert_eq!(read["reason"], "read", "{read}");
+    cli.complete(&turn);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_bridge_submitted_entry_image_only_uses_steer_id_not_empty_text() {
+    let mut h = harness_pi().await;
+    let (agent, cli, turn) = h.running_turn().await;
+    let mut request = tracked_steer(&agent, "", "m-img");
+    request["images"] = json!([{"data": "iVBORw0KGgo=", "mimeType": "image/png"}]);
+    let reply = h.request(request).await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["disposition"], "queued", "{reply}");
+    h.until_agent(&agent, "waiting image steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-img"))
+    })
+    .await;
+    let before = h.fetch(&agent).await["updatedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cli.emit(ProviderEvent::SteerReleased { id: "m-img".into() });
+    h.until_agent(&agent, "release applied", |a| {
+        a["updatedAt"]
+            .as_str()
+            .is_some_and(|updated| updated > before.as_str())
+    })
+    .await;
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({"id": "ordinary-empty", "parentId": null, "text": ""}),
+    });
+    cli.emit(ProviderEvent::ModeChanged {
+        mode_id: "plan".into(),
+    });
+    h.until_agent(&agent, "empty collision processed", |a| {
+        a["currentModeId"] == "plan"
+    })
+    .await;
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-img")),
+        "image-only steer was falsely settled by empty text: {snapshot}"
+    );
+    cli.emit(ProviderEvent::SubmittedUserEntry {
+        entry: json!({
+            "id": "entry-img", "parentId": null, "text": "", "steerId": "m-img"
+        }),
+    });
+    h.until_agent(&agent, "image steer settles", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty())
+    })
+    .await;
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-img"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_ne!(rows[0]["item"]["undelivered"], json!(true));
+    cli.complete(&turn);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_withdraw_during_inflight_queue_does_not_deliver() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, _turn) = h.running_turn().await;
+    let gate = h.steer_control.gate_queue();
+    let send = {
+        let address = h.running.local_addr.to_string();
+        let request = tracked_steer(&agent, "inflight withdraw", "m-inflight-w");
+        tokio::spawn(async move {
+            let client = Client::connect(paseo_client::Config::new(
+                address,
+                paseo_client::generate_client_id(),
+            ));
+            client.request(request).await.expect("send")
+        })
+    };
+    h.until_steer_calls("bridge queue", |calls| {
+        calls.iter().any(
+            |call| matches!(call, ControlledSteerCall::Queue { id, .. } if id == "m-inflight-w"),
+        )
+    })
+    .await;
+    let withdrawn = h
+        .request(withdraw(&agent, "m-inflight-w", "w-inflight"))
+        .await;
+    assert_eq!(withdrawn["withdrawn"], true, "{withdrawn}");
+    gate.release();
+    let reply = timeout(WAIT, send).await.unwrap().unwrap();
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert!(
+        cli.try_command().is_none(),
+        "withdrawn in-flight steer reached the provider"
+    );
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty()),
+        "{snapshot}"
+    );
+    let entries = h.timeline(&agent).await;
+    assert!(
+        !entries.iter().any(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-inflight-w"
+        }),
+        "{entries:#?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_stop_during_inflight_queue_drops_with_undelivered_row() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    let gate = h.steer_control.gate_queue();
+    let send = {
+        let address = h.running.local_addr.to_string();
+        let request = tracked_steer(&agent, "inflight stop", "m-inflight-stop");
+        tokio::spawn(async move {
+            let client = Client::connect(paseo_client::Config::new(
+                address,
+                paseo_client::generate_client_id(),
+            ));
+            client.request(request).await.expect("send")
+        })
+    };
+    h.until_steer_calls("bridge queue", |calls| {
+        calls.iter().any(
+            |call| matches!(call, ControlledSteerCall::Queue { id, .. } if id == "m-inflight-stop"),
+        )
+    })
+    .await;
+    let stop = tokio::spawn({
+        let address = h.running.local_addr.to_string();
+        let agent = agent.clone();
+        async move {
+            let client = Client::connect(paseo_client::Config::new(
+                address,
+                paseo_client::generate_client_id(),
+            ));
+            client
+                .request(json!({
+                    "type": "cancel_agent_request", "agentId": agent,
+                    "requestId": "stop-inflight"
+                }))
+                .await
+                .expect("cancel")
+        }
+    });
+    let interrupt = cli.interrupt().await;
+    assert_eq!(interrupt.as_deref(), Some(turn.as_str()));
+    h.until_steer_calls("bridge steer_clear", |calls| {
+        calls
+            .iter()
+            .any(|call| matches!(call, ControlledSteerCall::Clear))
+    })
+    .await;
+    cli.canceled(&turn);
+    let stopped = timeout(WAIT, stop).await.unwrap().unwrap();
+    assert_eq!(stopped["error"], Value::Null, "{stopped}");
+    gate.release();
+    let reply = timeout(WAIT, send).await.unwrap().unwrap();
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert!(
+        cli.try_command().is_none(),
+        "stopped in-flight steer reached the provider"
+    );
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty()),
+        "{snapshot}"
+    );
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message"
+                && entry["item"]["messageId"] == "m-inflight-stop"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["undelivered"], json!(true));
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_or_failed_steer_clear_does_not_hold_up_stop() {
+    let mut h = harness_pi().await;
+    let (agent, mut cli, turn) = h.running_turn().await;
+    let before = h.fetch(&agent).await["updatedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.request(tracked_steer(&agent, "released then stopped", "m-rel-stop"))
+        .await;
+    h.until_agent(&agent, "waiting released steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-rel-stop"))
+    })
+    .await;
+    cli.emit(ProviderEvent::SteerReleased {
+        id: "m-rel-stop".into(),
+    });
+    h.until_agent(&agent, "release applied", |a| {
+        a["updatedAt"]
+            .as_str()
+            .is_some_and(|updated| updated > before.as_str())
+    })
+    .await;
+
+    let gate = h.steer_control.gate_clear();
+    h.steer_control.clear_result(Err("clear failed".into()));
+    let stop = tokio::spawn({
+        let address = h.running.local_addr.to_string();
+        let agent = agent.clone();
+        async move {
+            let client = Client::connect(paseo_client::Config::new(
+                address,
+                paseo_client::generate_client_id(),
+            ));
+            client
+                .request(json!({
+                    "type": "cancel_agent_request", "agentId": agent,
+                    "requestId": "stop-slow-clear"
+                }))
+                .await
+                .expect("cancel")
+        }
+    });
+    h.until_steer_calls("bridge steer_clear", |calls| {
+        calls
+            .iter()
+            .any(|call| matches!(call, ControlledSteerCall::Clear))
+    })
+    .await;
+    // The clear call stays blocked on its gate until after this returns, so
+    // the interrupt arriving proves Stop did not wait for steer_clear.
+    let interrupt = timeout(WAIT, cli.interrupt())
+        .await
+        .expect("interrupt not held up by steer_clear");
+    assert_eq!(interrupt.as_deref(), Some(turn.as_str()));
+    cli.canceled(&turn);
+    let stopped = timeout(WAIT, stop).await.unwrap().unwrap();
+    assert_eq!(stopped["error"], Value::Null, "{stopped}");
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_none_or(|list| list.is_empty()),
+        "{snapshot}"
+    );
+    let entries = h.timeline(&agent).await;
+    let rows: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == "m-rel-stop"
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{entries:#?}");
+    assert_eq!(rows[0]["item"]["undelivered"], json!(true));
+    gate.release();
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_steer_queue_does_not_block_other_admissions() {
+    let mut h = harness_pi().await;
+    let (agent, _cli, _turn) = h.running_turn().await;
+    let gate = h.steer_control.gate_queue();
+    let send = {
+        let address = h.running.local_addr.to_string();
+        let request = tracked_steer(&agent, "slow steer", "m-slow");
+        tokio::spawn(async move {
+            let client = Client::connect(paseo_client::Config::new(
+                address,
+                paseo_client::generate_client_id(),
+            ));
+            client.request(request).await.expect("send")
+        })
+    };
+    h.until_steer_calls("bridge queue", |calls| {
+        calls
+            .iter()
+            .any(|call| matches!(call, ControlledSteerCall::Queue { id, .. } if id == "m-slow"))
+    })
+    .await;
+    let mut second = person(&agent, "later", "m-later");
+    second["activeTurnBehavior"] = json!("queue");
+    let reply = timeout(WAIT, h.request(second))
+        .await
+        .expect("a second send waited on the slow ride");
+    assert_eq!(reply["accepted"], true, "{reply}");
+    gate.release();
+    let reply = timeout(WAIT, send).await.unwrap().unwrap();
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["disposition"], "queued", "{reply}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_turn_failure_and_cancel_settle_released_steers() {
+    for cancel in [false, true] {
+        let mut h = harness_pi().await;
+        let (agent, cli, turn) = h.running_turn().await;
+        h.request(tracked_steer(&agent, "released before end", "m-rel-end"))
+            .await;
+        h.until_agent(&agent, "waiting released steer", |a| {
+            a["waitingSteers"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-rel-end"))
+        })
+        .await;
+        let before = h.fetch(&agent).await["updatedAt"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        cli.emit(ProviderEvent::SteerReleased {
+            id: "m-rel-end".into(),
+        });
+        h.until_agent(&agent, "release applied", |a| {
+            a["updatedAt"]
+                .as_str()
+                .is_some_and(|updated| updated > before.as_str())
+        })
+        .await;
+        h.request(tracked_steer(&agent, "held until end", "m-held-end"))
+            .await;
+        h.until_agent(&agent, "two waiting steers", |a| {
+            a["waitingSteers"]
+                .as_array()
+                .is_some_and(|list| list.len() == 2)
+        })
+        .await;
+        if cancel {
+            cli.canceled(&turn);
+        } else {
+            cli.fail(&turn, "boom");
+        }
+        h.until_agent(&agent, "turn gone and steers settled", |a| {
+            a["status"] != "running"
+                && a["waitingSteers"]
+                    .as_array()
+                    .is_none_or(|list| list.is_empty())
+        })
+        .await;
+        let entries = h.timeline(&agent).await;
+        let rows = |id: &str| -> Vec<_> {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry["item"]["type"] == "user_message" && entry["item"]["messageId"] == id
+                })
+                .collect()
+        };
+        let released = rows("m-rel-end");
+        assert_eq!(released.len(), 1, "{entries:#?}");
+        assert_ne!(released[0]["item"]["undelivered"], json!(true));
+        let held = rows("m-held-end");
+        assert_eq!(held.len(), 1, "{entries:#?}");
+        assert_eq!(held[0]["item"]["undelivered"], json!(true));
+        let read = h.request(withdraw(&agent, "m-rel-end", "w-rel-end")).await;
+        assert_eq!(read["reason"], "read", "{read}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_pi_control_error_on_withdraw_is_an_error_and_keeps_the_steer() {
+    let (controlled, sessions) = ControlledProvider::new("controlled");
+    let mut h = harness_provider(Config::ephemeral(), controlled, sessions).await;
+    let (agent, _cli, _turn) = h.running_turn().await;
+    h.request(tracked_steer(&agent, "kept on error", "m-err"))
+        .await;
+    h.until_agent(&agent, "waiting steer", |a| {
+        a["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-err"))
+    })
+    .await;
+    h.steer_control.withdraw_result(Err("bridge down".into()));
+    let error = h.request(withdraw(&agent, "m-err", "w-err")).await;
+    assert_eq!(error["withdrawn"], false, "{error}");
+    assert_eq!(error["reason"], "error", "{error}");
+    assert_eq!(error["error"], "bridge down", "{error}");
+    let snapshot = h.fetch(&agent).await;
+    assert!(
+        snapshot["waitingSteers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["messageId"] == "m-err")),
+        "an errored cancel must keep the steer: {snapshot}"
+    );
+    h.stop().await;
 }

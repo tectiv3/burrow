@@ -25,7 +25,7 @@ use std::time::Duration;
 use burrow_provider::Image;
 use tokio::time::Instant;
 
-use super::cell::{Admitted, TrackedHold};
+use super::cell::{Admitted, BridgeCommit, BridgeHold, TrackedHold};
 use super::envelope::Body;
 use super::inbox::{End, How, Prompt, Sender, Switch, is_command};
 use super::prompts::Stand;
@@ -584,7 +584,7 @@ async fn deliver(
     // and M7b 7, Gemini's M7b 9). Storage that stalls holds up the sends
     // after it, never the agent's work or its CLI's exit (B7).
     let cell = daemon.agents.cell(&agent_id);
-    let in_line = cell.admission.lock().await;
+    let mut in_line = Some(cell.admission.lock().await);
     // Images are kept, unlike Paseo, so other clients can show a person's,
     // and the agent's saved queue names them by file: before the prompt is
     // admitted, so it is never sent or saved without them. A provider
@@ -647,7 +647,124 @@ async fn deliver(
         mode: mode.map(str::to_string),
         switch: asks.switch.cloned().map(Box::new),
     };
+    let mut baseline_hold = track_steer;
     if track_steer {
+        let bridge_control = (daemon.agents.live(&agent_id))
+            .filter(|live| live.info.id == "pi")
+            .and_then(|live| live.control.clone());
+        if let Some(control) = bridge_control {
+            baseline_hold = false;
+            let sent_at = crate::clock::now_iso();
+            let held = cell.prepare_bridge_tracked_steer(
+                &prompt,
+                fingerprint,
+                sent_at,
+                held_attachments.clone(),
+            )?;
+            match held {
+                BridgeHold::Duplicate => {
+                    drop(in_line);
+                    return Ok(delivered(Delivery::Duplicate, None, None));
+                }
+                BridgeHold::NotRunning => {}
+                BridgeHold::Pending => {
+                    drop(in_line);
+                    let queued = control
+                        .steer_queue(
+                            &client_message_id,
+                            &prompt.body.prompt,
+                            prompt.body.images.clone(),
+                        )
+                        .await;
+                    let mut fallback = false;
+                    match queued {
+                        Ok(true) => match cell.commit_bridge_tracked_steer(
+                            &client_message_id,
+                            fingerprint,
+                            |waiting| {
+                                super::steering::sync_waiting_steers(daemon, &agent_id, waiting)
+                            },
+                        ) {
+                            BridgeCommit::Committed | BridgeCommit::Gone => {}
+                            BridgeCommit::TurnChanged => {
+                                match control.steer_withdraw(&client_message_id).await {
+                                    Ok(true)
+                                        if cell.tracked_steer_state(&client_message_id)
+                                            == Some(super::steering::SteerState::Released) =>
+                                    {
+                                        tracing::debug!(
+                                            agent_id,
+                                            message_id = %client_message_id,
+                                            "Pi bridge already released a tracked steer after its turn changed; keeping it for bridge settlement"
+                                        );
+                                    }
+                                    Ok(true) => {
+                                        cell.discard_bridge_steer(&client_message_id);
+                                        fallback = true;
+                                    }
+                                    Ok(false) => {
+                                        tracing::debug!(
+                                            agent_id,
+                                            message_id = %client_message_id,
+                                            "Pi bridge refused to withdraw a tracked steer after its turn changed; keeping it for bridge settlement"
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            agent_id,
+                                            message_id = %client_message_id,
+                                            %error,
+                                            "withdrawing a Pi steer queued after its turn changed failed; keeping it for bridge settlement"
+                                        );
+                                        return Err(format!(
+                                            "Could not withdraw tracked steer from Pi after its turn changed: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                        },
+                        Ok(false) => {
+                            tracing::debug!(
+                                agent_id,
+                                message_id = %client_message_id,
+                                "Pi bridge did not queue a tracked steer; falling back to an immediate steer"
+                            );
+                            if cell.abort_bridge_pending(&client_message_id) {
+                                fallback = true;
+                            } else {
+                                fallback = matches!(
+                                    cell.commit_bridge_tracked_steer(
+                                        &client_message_id,
+                                        fingerprint,
+                                        |waiting| {
+                                            super::steering::sync_waiting_steers(
+                                                daemon, &agent_id, waiting,
+                                            )
+                                        },
+                                    ),
+                                    BridgeCommit::TurnChanged
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                agent_id,
+                                message_id = %client_message_id,
+                                %error,
+                                "Pi bridge queue request failed; keeping the tracked steer for possible bridge settlement"
+                            );
+                            return Err(format!("Could not queue tracked steer with Pi: {error}"));
+                        }
+                    }
+                    if !fallback {
+                        return Ok(delivered(Delivery::Queued, None, None));
+                    }
+                    in_line = Some(cell.admission.lock().await);
+                }
+            }
+        }
+    }
+    if baseline_hold {
         let sent_at = crate::clock::now_iso();
         let held =
             cell.hold_tracked_steer(&prompt, fingerprint, sent_at, held_attachments, |waiting| {
@@ -1204,6 +1321,184 @@ mod tests {
             "the prompt ran and was reported withdrawn"
         );
         daemon.agents.shutdown();
+    }
+
+    /// TurnChanged on a queued Pi steer whose bridge withdraw is refused or
+    /// errors keeps the reserved steer for bridge settlement and never falls
+    /// back to an immediate inbox admission, which would deliver it twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pi_turn_changed_refused_or_failed_withdraw_preserves_the_steer() {
+        use super::super::steering::SteerState;
+        use burrow_provider::ProviderEvent;
+        use burrow_provider::controlled::ControlledSteerCall;
+        use serde_json::json;
+
+        for withdraw_error in [false, true] {
+            let (controlled, mut sessions) = ControlledProvider::new("pi");
+            let steer = controlled.steer_control();
+            let (daemon, agent_id) = agent_of(Arc::new(controlled)).await;
+            let started = deliver(
+                &daemon,
+                &agent_id,
+                "start",
+                Some("m-start".into()),
+                Vec::new(),
+                Asks::default(),
+                Sender::Person,
+            )
+            .await
+            .expect("turn starts");
+            assert_eq!(started.delivery, Delivery::Started);
+            let mut cli = sessions.next().await;
+            let turn = cli.prompt().await.turn_id;
+            cli.started(&turn);
+
+            let gate = steer.gate_queue();
+            if withdraw_error {
+                steer.withdraw_result(Err("withdraw failed".into()));
+            } else {
+                steer.withdraw_result(Ok(false));
+            }
+            let send = tokio::spawn({
+                let (daemon, agent_id) = (daemon.clone(), agent_id.clone());
+                async move {
+                    deliver(
+                        &daemon,
+                        &agent_id,
+                        "turn changed steer",
+                        Some("m-turn-changed".into()),
+                        Vec::new(),
+                        Asks {
+                            behavior: Some("steer"),
+                            track_steer: true,
+                            ..Asks::default()
+                        },
+                        Sender::Person,
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if steer.calls().iter().any(|call| {
+                        matches!(
+                            call,
+                            ControlledSteerCall::Queue { id, .. } if id == "m-turn-changed"
+                        )
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("bridge queue request");
+            let live = daemon.agents.live(&agent_id).expect("live session");
+            {
+                let mut state = live.run();
+                state.run = Some(ActiveRun::new("changed-turn".into()));
+            }
+            gate.release();
+            let sent = send.await.unwrap();
+            if withdraw_error {
+                let error = sent.expect_err("withdraw error surfaces");
+                assert!(error.contains("withdraw failed"), "{error}");
+            } else {
+                assert_eq!(
+                    sent.expect("preserved as queued").delivery,
+                    Delivery::Queued
+                );
+            }
+            assert!(
+                cli.try_command().is_none(),
+                "TurnChanged fell back to an immediate steer"
+            );
+            assert_eq!(
+                steer.calls(),
+                vec![
+                    ControlledSteerCall::Queue {
+                        id: "m-turn-changed".into(),
+                        text: "turn changed steer".into(),
+                        images: 0
+                    },
+                    ControlledSteerCall::Withdraw {
+                        id: "m-turn-changed".into()
+                    },
+                ]
+            );
+            let cell = daemon.agents.cell(&agent_id);
+            assert_eq!(
+                cell.tracked_steer_state("m-turn-changed"),
+                Some(SteerState::Pending),
+                "TurnChanged discarded the reserved steer"
+            );
+            let withdrawn =
+                super::super::withdraw_steer(&daemon, &agent_id, "m-turn-changed").await;
+            if withdraw_error {
+                assert!(
+                    matches!(withdrawn, super::super::SteerWithdrawOutcome::Error(ref e) if e == "withdraw failed"),
+                    "{withdrawn:?}"
+                );
+            } else {
+                assert_eq!(withdrawn, super::super::SteerWithdrawOutcome::Refused);
+            }
+            assert_eq!(
+                cell.tracked_steer_state("m-turn-changed"),
+                Some(SteerState::Pending)
+            );
+
+            cli.emit(ProviderEvent::SteerReleased {
+                id: "m-turn-changed".into(),
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if cell.tracked_steer_state("m-turn-changed") == Some(SteerState::Released) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("late bridge release");
+            cli.emit(ProviderEvent::SubmittedUserEntry {
+                entry: json!({
+                    "id": "entry-turn-changed", "parentId": null,
+                    "text": "turn changed steer", "steerId": "m-turn-changed"
+                }),
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if cell.tracked_steer_state("m-turn-changed") == Some(SteerState::Read) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("late bridge submission");
+            assert!(
+                cli.try_command().is_none(),
+                "TurnChanged later reached the provider as a duplicate"
+            );
+            let rows = daemon.apply(|store| {
+                let rows = store
+                    .ensure_timeline(&agent_id)
+                    .map(|timeline| {
+                        timeline
+                            .rows()
+                            .iter()
+                            .filter(|row| {
+                                row.item["type"] == "user_message"
+                                    && row.item["messageId"] == "m-turn-changed"
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                (rows, Vec::new())
+            });
+            assert_eq!(rows, 1, "one submitted row for the steer");
+            daemon.agents.shutdown();
+        }
     }
 
     /// The CLI starts a turn while its session is opening. That turn is the

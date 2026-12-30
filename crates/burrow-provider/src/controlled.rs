@@ -18,11 +18,11 @@
 //! Every wait gives up after [`WITHIN`] and panics with what it waited
 //! for, so a test that goes wrong fails instead of hanging.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     Capabilities, Command, ControlFuture, Image, Mode, Origin, Provider, ProviderError,
@@ -33,18 +33,159 @@ use crate::{
 /// How long a [`Controller`] or [`Sessions`] waits for the daemon.
 pub const WITHIN: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlledSteerCall {
+    Queue {
+        id: String,
+        text: String,
+        images: usize,
+    },
+    Withdraw {
+        id: String,
+    },
+    Clear,
+}
+
+/// A one-shot barrier a test releases to let a held steer control call finish.
+#[derive(Debug, Clone)]
+pub struct ControlGate {
+    released: Arc<watch::Sender<bool>>,
+}
+
+impl ControlGate {
+    fn new() -> Self {
+        Self {
+            released: Arc::new(watch::channel(false).0),
+        }
+    }
+
+    pub fn release(&self) {
+        self.released.send_replace(true);
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.released.subscribe();
+        let _ = rx.wait_for(|released| *released).await;
+    }
+}
+
+#[derive(Debug, Default)]
+struct ControlledSteerState {
+    queue: Option<Result<bool, String>>,
+    withdraw: Option<Result<bool, String>>,
+    clear: Option<Result<bool, String>>,
+    queue_gate: Option<ControlGate>,
+    withdraw_gate: Option<ControlGate>,
+    clear_gate: Option<ControlGate>,
+    calls: Vec<ControlledSteerCall>,
+}
+
+/// The steer control a [`ControlledProvider`]'s sessions expose, with its
+/// answers settable and every request kept for the test.
+#[derive(Debug, Clone, Default)]
+pub struct ControlledSteer {
+    state: Arc<Mutex<ControlledSteerState>>,
+}
+
+impl ControlledSteer {
+    pub fn queue_result(&self, result: Result<bool, String>) {
+        self.state.lock().unwrap().queue = Some(result);
+    }
+
+    pub fn withdraw_result(&self, result: Result<bool, String>) {
+        self.state.lock().unwrap().withdraw = Some(result);
+    }
+
+    pub fn clear_result(&self, result: Result<bool, String>) {
+        self.state.lock().unwrap().clear = Some(result);
+    }
+
+    pub fn gate_queue(&self) -> ControlGate {
+        let gate = ControlGate::new();
+        self.state.lock().unwrap().queue_gate = Some(gate.clone());
+        gate
+    }
+
+    pub fn gate_withdraw(&self) -> ControlGate {
+        let gate = ControlGate::new();
+        self.state.lock().unwrap().withdraw_gate = Some(gate.clone());
+        gate
+    }
+
+    pub fn gate_clear(&self) -> ControlGate {
+        let gate = ControlGate::new();
+        self.state.lock().unwrap().clear_gate = Some(gate.clone());
+        gate
+    }
+
+    pub fn calls(&self) -> Vec<ControlledSteerCall> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    async fn queue(&self, id: &str, text: &str, images: usize) -> Result<bool, String> {
+        let (gate, result) = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(ControlledSteerCall::Queue {
+                id: id.to_string(),
+                text: text.to_string(),
+                images,
+            });
+            (
+                state.queue_gate.clone(),
+                state.queue.clone().unwrap_or(Ok(true)),
+            )
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+        result
+    }
+
+    async fn withdraw(&self, id: &str) -> Result<bool, String> {
+        let (gate, result) = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .calls
+                .push(ControlledSteerCall::Withdraw { id: id.to_string() });
+            (
+                state.withdraw_gate.clone(),
+                state.withdraw.clone().unwrap_or(Ok(true)),
+            )
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+        result
+    }
+
+    async fn clear(&self) -> Result<bool, String> {
+        let (gate, result) = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(ControlledSteerCall::Clear);
+            (
+                state.clear_gate.clone(),
+                state.clear.clone().unwrap_or(Ok(true)),
+            )
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+        result
+    }
+}
+
 pub struct ControlledProvider {
     info: ProviderInfo,
     opened: mpsc::UnboundedSender<Controller>,
     /// Its sessions say when they are up ([`Provider::opens_at_start`]):
     /// the test sends `SessionStarted` or `Exited`.
     opens_at_start: bool,
-    accept_steer_withdraw: bool,
+    steer: ControlledSteer,
 }
 
 #[derive(Debug)]
 struct ControlledControl {
-    accept_steer_withdraw: bool,
+    steer: ControlledSteer,
 }
 
 impl SessionControl for ControlledControl {
@@ -71,20 +212,26 @@ impl SessionControl for ControlledControl {
 
     fn steer_queue(
         &self,
-        _id: &str,
-        _text: &str,
-        _images: Vec<Image>,
+        id: &str,
+        text: &str,
+        images: Vec<Image>,
     ) -> ControlFuture<'_, Result<bool, String>> {
-        Box::pin(async { Ok(true) })
+        let id = id.to_string();
+        let text = text.to_string();
+        let images = images.len();
+        let steer = self.steer.clone();
+        Box::pin(async move { steer.queue(&id, &text, images).await })
     }
 
-    fn steer_withdraw(&self, _id: &str) -> ControlFuture<'_, Result<bool, String>> {
-        let accept = self.accept_steer_withdraw;
-        Box::pin(async move { Ok(accept) })
+    fn steer_withdraw(&self, id: &str) -> ControlFuture<'_, Result<bool, String>> {
+        let id = id.to_string();
+        let steer = self.steer.clone();
+        Box::pin(async move { steer.withdraw(&id).await })
     }
 
     fn steer_clear(&self) -> ControlFuture<'_, Result<bool, String>> {
-        Box::pin(async { Ok(true) })
+        let steer = self.steer.clone();
+        Box::pin(async move { steer.clear().await })
     }
 }
 
@@ -125,7 +272,7 @@ impl ControlledProvider {
             info,
             opened,
             opens_at_start,
-            accept_steer_withdraw: true,
+            steer: ControlledSteer::default(),
         };
         (provider, Sessions(sessions))
     }
@@ -133,8 +280,8 @@ impl ControlledProvider {
     /// The same, for a provider whose native steer transport refuses
     /// withdrawals: the held steer stays waiting and reports `refused`.
     pub fn refusing_steer_withdraw(id: &str) -> (Self, Sessions) {
-        let (mut provider, sessions) = Self::new(id);
-        provider.accept_steer_withdraw = false;
+        let (provider, sessions) = Self::new(id);
+        provider.steer.withdraw_result(Ok(false));
         (provider, sessions)
     }
 
@@ -152,6 +299,14 @@ impl ControlledProvider {
         let (mut provider, sessions) = Self::new(id);
         provider.info.capabilities.steer = false;
         (provider, sessions)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.info.id
+    }
+
+    pub fn steer_control(&self) -> ControlledSteer {
+        self.steer.clone()
     }
 }
 
@@ -182,7 +337,7 @@ impl Provider for ControlledProvider {
             commands,
             events: sent,
             control: Some(Arc::new(ControlledControl {
-                accept_steer_withdraw: self.accept_steer_withdraw,
+                steer: self.steer.clone(),
             })),
         })
     }
@@ -506,5 +661,34 @@ mod tests {
             Some(ProviderEvent::Exited { error: None })
         ));
         assert_eq!(session.events.recv().await, None, "nothing after the exit");
+    }
+
+    #[tokio::test]
+    async fn steer_control_records_requests_and_uses_configured_results() {
+        let (provider, _sessions) = ControlledProvider::new("pi");
+        let control = provider.steer_control();
+        control.queue_result(Ok(false));
+        control.withdraw_result(Err("bridge down".into()));
+        control.clear_result(Ok(false));
+        let session = provider.start(SessionSpec::default()).unwrap();
+        let control = session.control.unwrap();
+        assert_eq!(control.steer_queue("m1", "hi", Vec::new()).await, Ok(false));
+        assert_eq!(
+            control.steer_withdraw("m1").await,
+            Err("bridge down".into())
+        );
+        assert_eq!(control.steer_clear().await, Ok(false));
+        assert_eq!(
+            provider.steer_control().calls(),
+            vec![
+                ControlledSteerCall::Queue {
+                    id: "m1".into(),
+                    text: "hi".into(),
+                    images: 0
+                },
+                ControlledSteerCall::Withdraw { id: "m1".into() },
+                ControlledSteerCall::Clear,
+            ]
+        );
     }
 }
