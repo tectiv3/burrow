@@ -57,6 +57,7 @@ impl Provider for ExitsAfterTurn {
                     let _ = events.send(ProviderEvent::TurnCompleted {
                         turn: Some(turn_id),
                         usage: None,
+                        metrics: Vec::new(),
                     });
                     let _ = events.send(ProviderEvent::Exited { error: None });
                     return;

@@ -7,6 +7,7 @@
 //! folded into one entry ([`crate::projection`]); a client that asks for
 //! `canonical` gets one entry per row. Live `agent_stream` frames carry rows.
 
+use burrow_protocol::metrics::AgentMetric;
 use burrow_protocol::timeline::{Direction, TimelineCursor, TimelineEntry, TimelineWindow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +25,9 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     pub timestamp: String,
+    /// Completed-turn metrics stamped on this row when it is the turn's footer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<Vec<AgentMetric>>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,11 +98,55 @@ impl Timeline {
             item,
             turn_id,
             timestamp,
+            turn_metrics: None,
         };
         self.next_seq += 1;
         self.projection.append(&row);
         self.rows.push(row.clone());
         row
+    }
+
+    /// Puts a completed turn's metrics on the row the app hangs its turn
+    /// footer on: the turn's last assistant message, else its last
+    /// non-trigger row. Returns that row's seq when stamped.
+    pub fn stamp_turn_metrics(
+        &mut self,
+        turn_id: Option<&str>,
+        metrics: &[AgentMetric],
+    ) -> Option<u64> {
+        if metrics.is_empty() || self.rows.is_empty() {
+            return None;
+        }
+        let segment_start = self.active_segment_start();
+        let tail = self.rows.len() - 1;
+        let mut last = match turn_id {
+            Some(turn) => (self
+                .rows
+                .iter()
+                .rposition(|row| row.seq > segment_start && row.turn_id.as_deref() == Some(turn)))
+            .or_else(|| {
+                (self.rows[tail].seq > segment_start && self.rows[tail].turn_id.is_none())
+                    .then_some(tail)
+            })?,
+            None => tail,
+        };
+        let origin = self.rows[last].turn_id.clone();
+        while last + 1 < self.rows.len() {
+            let next = &self.rows[last + 1];
+            if !continues_metric_turn(
+                origin.as_deref(),
+                next.turn_id.as_deref(),
+                is_turn_trigger(&next.item),
+            ) {
+                break;
+            }
+            last += 1;
+        }
+        let footer = find_turn_footer(&self.rows[..=last])?;
+        self.rows[footer].turn_metrics = Some(metrics.to_vec());
+        let seq = self.rows[footer].seq;
+        self.projection = Projection::new(&self.rows);
+        Some(seq)
     }
 
     /// Where the history the chat's current provider has begins: the seq of
@@ -308,6 +356,69 @@ impl Timeline {
             }
         }
     }
+}
+
+/// Paseo's `isTimelineTurnTrigger`: a prompt, a provider switch, or a
+/// delivered-prompt tool row.
+fn is_turn_trigger(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("user_message" | "provider_switch") => true,
+        Some("tool_call") => matches!(
+            item["name"].as_str(),
+            Some(
+                "heartbeat"
+                    | "agent_message"
+                    | "agent_finished"
+                    | "agent_errored"
+                    | "agent_needs_permission"
+                    | "agent_closed"
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn continues_metric_turn(origin: Option<&str>, next: Option<&str>, next_is_trigger: bool) -> bool {
+    match next {
+        Some(next) => origin == Some(next),
+        None => !next_is_trigger,
+    }
+}
+
+fn continues_stamp_turn(previous: Option<&str>, next: Option<&str>, next_is_trigger: bool) -> bool {
+    match (previous, next) {
+        (Some(previous), Some(next)) => previous == next,
+        _ => !next_is_trigger,
+    }
+}
+
+/// Paseo's `findTimelineTurnFooter`, scanning newest first.
+fn find_turn_footer(rows: &[Row]) -> Option<usize> {
+    let mut next: Option<(Option<&str>, bool)> = None;
+    let mut runtime_id: Option<&str> = None;
+    let mut fallback = None;
+    for (index, row) in rows.iter().enumerate().rev() {
+        let is_trigger = is_turn_trigger(&row.item);
+        if let Some((next_turn, next_trigger)) = next
+            && !continues_stamp_turn(row.turn_id.as_deref(), next_turn, next_trigger)
+        {
+            break;
+        }
+        if runtime_id.is_some() && row.turn_id.is_some() && row.turn_id.as_deref() != runtime_id {
+            break;
+        }
+        if runtime_id.is_none() {
+            runtime_id = row.turn_id.as_deref();
+        }
+        if row.item["type"] == "assistant_message" {
+            return Some(index);
+        }
+        if !is_trigger {
+            fallback.get_or_insert(index);
+        }
+        next = Some((row.turn_id.as_deref(), is_trigger));
+    }
+    fallback
 }
 
 /// Whether `next` is part of the same turn as `previous`, as Paseo's
@@ -607,6 +718,79 @@ mod tests {
             older.entries[0].item["status"], "completed",
             "the whole call"
         );
+    }
+
+    #[test]
+    fn a_turns_metrics_stamp_its_last_assistant_row() {
+        let mut timeline = Timeline::new();
+        for (item, turn) in [
+            (json!({"type": "user_message", "text": "go"}), "t1"),
+            (json!({"type": "assistant_message", "text": "a"}), "t1"),
+            (
+                json!({"type": "tool_call", "callId": "c", "name": "Bash", "status": "completed"}),
+                "t1",
+            ),
+            (json!({"type": "assistant_message", "text": "b"}), "t1"),
+            (json!({"type": "user_message", "text": "next"}), "t2"),
+        ] {
+            timeline.append("echo", item, Some(turn.into()), String::new());
+        }
+        let metrics = vec![burrow_protocol::metrics::AgentMetric {
+            label: "Speed".into(),
+            value: "~100 tok/s".into(),
+            tone: None,
+        }];
+        assert_eq!(timeline.stamp_turn_metrics(Some("t1"), &metrics), Some(4));
+        assert!(timeline.rows()[3].turn_metrics.is_some());
+        assert!(timeline.rows()[1].turn_metrics.is_none());
+        let page = timeline.fetch(Direction::Tail, None, 40, false, false);
+        assert_eq!(
+            page.entries[3].turn_metrics.as_deref(),
+            Some(metrics.as_slice())
+        );
+        // A turn with only its trigger row has no footer to stamp.
+        assert_eq!(timeline.stamp_turn_metrics(Some("t2"), &metrics), None);
+        timeline.append(
+            "echo",
+            json!({"type": "assistant_message", "text": "second"}),
+            Some("t2".into()),
+            String::new(),
+        );
+        // Stamping another turn keeps the first row's metrics.
+        assert_eq!(timeline.stamp_turn_metrics(Some("t2"), &metrics), Some(6));
+        assert!(timeline.rows()[3].turn_metrics.is_some());
+        // A provider switch boundary belongs to the new segment only.
+        timeline.append(
+            "echo",
+            json!({"type": "provider_switch", "from": "echo", "to": "claude"}),
+            None,
+            String::new(),
+        );
+        assert_eq!(timeline.stamp_turn_metrics(Some("t1"), &metrics), None);
+    }
+
+    #[test]
+    fn a_turn_without_an_assistant_row_stamps_its_last_non_trigger_row() {
+        let mut timeline = Timeline::new();
+        for item in [
+            json!({"type": "user_message", "text": "go"}),
+            json!({"type": "tool_call", "callId": "c", "name": "Bash", "status": "completed"}),
+        ] {
+            timeline.append("echo", item, Some("t1".into()), String::new());
+        }
+        let metrics = vec![burrow_protocol::metrics::AgentMetric {
+            label: "Elapsed".into(),
+            value: "1.0s".into(),
+            tone: None,
+        }];
+        assert_eq!(timeline.stamp_turn_metrics(Some("t1"), &metrics), Some(2));
+        let page = timeline.fetch(Direction::Tail, None, 40, false, true);
+        let stamped: Vec<_> = page
+            .entries
+            .iter()
+            .filter_map(|entry| entry.turn_metrics.as_deref())
+            .collect();
+        assert_eq!(stamped, vec![metrics.as_slice()]);
     }
 
     #[test]

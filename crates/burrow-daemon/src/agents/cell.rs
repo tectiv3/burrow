@@ -31,11 +31,12 @@
 //! [`AgentCell::drive_with`] is for a caller that holds it already (a
 //! turn's end, a Stop).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use burrow_protocol::directory::WaitingSteer;
 use burrow_protocol::synced::Cursor;
 use burrow_provider::{SteerAnswer, TurnToken};
 use serde_json::Value;
@@ -52,6 +53,7 @@ use super::prompts::{PromptTable, Stand};
 use super::queue;
 use super::queue_sync;
 use super::receipt::{self, Behavior, Receipt, SenderKind};
+use super::steering::{self, HeldSteer};
 use super::turn::{CancelCause, Origin, Pending, TurnKey, TurnOutcome};
 use crate::persist::{Persist, QueuedMessage, SavedUrgency};
 use crate::store::StoreEvent;
@@ -129,6 +131,24 @@ pub(super) enum Withdrawal {
     NotFound,
     /// A batch has it: it is being handed to the provider.
     AlreadyDispatching,
+}
+
+/// What a tracked-steer hold did with a send.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TrackedHold {
+    Held,
+    Duplicate,
+    NotRunning,
+}
+
+/// What withdrawing a tracked steer found.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TrackedWithdraw {
+    Withdrawn,
+    Read,
+    Released,
+    Refused,
+    NotFound,
 }
 
 /// What a send is told when the cell has it.
@@ -316,6 +336,8 @@ pub(super) struct RunState {
     /// adapter calls each, and the public id of the turn its rows go to.
     /// Kept past the run's end, for what the CLI says of it late.
     own_runs: VecDeque<(TurnToken, String)>,
+    /// Tracked steers waiting for a turn boundary, oldest first.
+    pub(super) held_steers: VecDeque<HeldSteer>,
 }
 
 /// How many self-started runs a session remembers the names of.
@@ -952,10 +974,14 @@ impl AgentCell {
     pub(super) fn start_run(&self, generation: u64, counted: u64) {
         let mut run = self.run.lock().unwrap_or_else(|p| p.into_inner());
         let turn_counter = run.state.turn_counter.max(counted);
+        // Tracked steers belong to the agent, not one CLI session: a
+        // released steer can still be queued while a new session opens.
+        let held_steers = std::mem::take(&mut run.state.held_steers);
         *run = Run {
             generation,
             state: RunState {
                 turn_counter,
+                held_steers,
                 ..RunState::default()
             },
         };
@@ -1119,6 +1145,120 @@ impl AgentCell {
             running,
             receipt,
         })
+    }
+
+    /// Holds a tracked steer until a turn boundary instead of sending it as
+    /// an immediate steer. `sync` is called with the snapshot's waiting list
+    /// while the run lock is held, so a concurrent turn end cannot reorder
+    /// the record update.
+    pub(super) fn hold_tracked_steer(
+        &self,
+        prompt: &Prompt<Body>,
+        fingerprint: u64,
+        sent_at: String,
+        attachments: Option<Vec<BTreeMap<String, Value>>>,
+        sync: impl FnOnce(&[WaitingSteer]),
+    ) -> Result<TrackedHold, String> {
+        let mut run = self.run_lock();
+        if run.state.run.is_none() {
+            return Ok(TrackedHold::NotRunning);
+        }
+        let mut delivery = self.delivery();
+        match delivery.prompts.sent_before(&prompt.id) {
+            Some(sent) if sent != fingerprint => return Err(KEY_CONFLICT.into()),
+            Some(_) => return Ok(TrackedHold::Duplicate),
+            None => {}
+        }
+        if let Some(held) = delivery.inbox.get(&prompt.id) {
+            if held.body.fingerprint != fingerprint {
+                return Err(KEY_CONFLICT.into());
+            }
+            return Ok(TrackedHold::Duplicate);
+        }
+        let id = prompt.id.clone();
+        let turn_id = run
+            .state
+            .active_turn()
+            .expect("checked the run exists")
+            .to_string();
+        delivery.prompts.remember_send(&id, fingerprint);
+        delivery.prompts.set(&id, Stand::Waiting { held: false });
+        run.state.held_steers.push_back(HeldSteer::new(
+            prompt.clone(),
+            turn_id,
+            sent_at,
+            attachments,
+        ));
+        let waiting = steering::waiting_steers(&run.state.held_steers);
+        drop(delivery);
+        sync(&waiting);
+        self.changed.send_modify(|n| *n += 1);
+        Ok(TrackedHold::Held)
+    }
+
+    /// Where a tracked steer stands now, without changing it, so the caller
+    /// can ask the provider's transport before resolving a withdrawal.
+    pub(super) fn tracked_steer_state(&self, message_id: &str) -> Option<steering::SteerState> {
+        let run = self.run_lock();
+        (run.state.held_steers.iter().rev())
+            .find(|held| held.message_id == message_id)
+            .map(|held| held.state)
+    }
+
+    pub(super) fn withdraw_tracked_steer(
+        &self,
+        message_id: &str,
+        cancel_accepted: impl FnOnce() -> bool,
+        sync: impl FnOnce(&[WaitingSteer]),
+    ) -> TrackedWithdraw {
+        let mut run = self.run_lock();
+        let resolution =
+            steering::withdraw(&mut run.state.held_steers, message_id, cancel_accepted);
+        match resolution {
+            steering::WithdrawResolution::Withdrawn => {
+                let waiting = steering::waiting_steers(&run.state.held_steers);
+                self.end_tracked_steer(message_id, End::Withdrawn);
+                sync(&waiting);
+                TrackedWithdraw::Withdrawn
+            }
+            steering::WithdrawResolution::Read => TrackedWithdraw::Read,
+            steering::WithdrawResolution::Released => TrackedWithdraw::Released,
+            steering::WithdrawResolution::Refused => TrackedWithdraw::Refused,
+            steering::WithdrawResolution::NotFound => TrackedWithdraw::NotFound,
+        }
+    }
+
+    /// Removes every tracked steer still waiting (and read tombstones), for
+    /// an agent being archived.
+    pub(super) fn drain_tracked_steers(&self) -> Vec<HeldSteer> {
+        let mut run = self.run_lock();
+        steering::take_all(&mut run.state.held_steers)
+    }
+
+    pub(super) fn end_tracked_steer(&self, message_id: &str, end: End) {
+        let mut delivery = self.delivery();
+        delivery.receipts.remove(message_id);
+        delivery.joined.remove(message_id);
+        delivery.prompts.forget_send(message_id);
+        delivery.prompts.set(message_id, Stand::Ended(end));
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// Injects a released tracked steer into the existing person-prompt path,
+    /// under the run lock its caller holds (so the inbox sees no running turn).
+    pub(super) fn deliver_released_prompt(&self, prompt: Prompt<Body>) {
+        let facts = Facts::default();
+        self.drive_with(&facts, |inbox, facts, now| {
+            let fx = inbox.on(
+                Input::Person {
+                    prompt,
+                    urgency: Urgency::Steer,
+                },
+                facts,
+                now,
+            );
+            ((), fx)
+        });
     }
 
     /// [`admit_wanted`](Self::admit_wanted), wanted.

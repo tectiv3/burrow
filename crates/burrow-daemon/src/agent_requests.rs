@@ -93,6 +93,36 @@ pub(crate) fn images(images: Option<Vec<ImagePayload>>) -> Vec<Image> {
         .collect()
 }
 
+/// Inline images first, then uploaded images from `attachments`
+/// (`resolveAgentPrompt`, `prompt-attachments.ts:59-117`; Codex's M7
+/// review 25). Other structured attachments are not Burrow's and are left
+/// out of the provider prompt.
+async fn prompt_images(
+    daemon: Arc<Daemon>,
+    inline: Option<Vec<ImagePayload>>,
+    attachments: Option<&[Value]>,
+) -> Result<Vec<Image>, String> {
+    let mut result = images(inline);
+    let uploaded: Vec<Value> = attachments
+        .into_iter()
+        .flatten()
+        .filter(|attachment| attachment["type"] == "uploaded_file" && attachment["role"] == "image")
+        .cloned()
+        .collect();
+    if uploaded.is_empty() {
+        return Ok(result);
+    }
+    let reader = daemon;
+    let read = tokio::task::spawn_blocking(move || {
+        let read = uploaded
+            .iter()
+            .map(|attachment| reader.attachments.uploaded(attachment));
+        read.collect::<Result<Vec<_>, String>>()
+    });
+    result.extend(read.await.unwrap_or_else(|error| Err(error.to_string()))?);
+    Ok(result)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentConfig {
@@ -329,6 +359,8 @@ struct SendRequest {
     /// requires `messageId`.
     #[serde(default)]
     track_steer: Option<bool>,
+    #[serde(default)]
+    attachments: Option<Vec<Value>>,
 }
 
 /// `AgentActiveTurnBehaviorSchema` (`messages.ts:1472` at v0.19.1).
@@ -593,28 +625,16 @@ async fn switch_provider(daemon: &Arc<Daemon>, request: SwitchRequest) -> Value 
     let before = provider_of();
     let queue = request.active_turn_behavior.is_some();
     let (text, id) = (&request.text, request.message_id.clone());
-    // Inline images first, then uploaded ones (`resolveAgentPrompt`,
-    // `prompt-attachments.ts:59-117`; Codex's M7 review 25).
-    let inline = (request.images.iter().flatten()).map(|image| Image {
-        data: image.data.clone(),
-        mime_type: image.mime_type.clone(),
-    });
-    let mut images: Vec<Image> = inline.collect();
-    let uploaded: Vec<Value> = (request.attachments.iter().flatten())
-        .filter(|a| a["type"] == "uploaded_file" && a["role"] == "image")
-        .cloned()
-        .collect();
-    if !uploaded.is_empty() {
-        let reader = daemon.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            let read = uploaded.iter().map(|a| reader.attachments.uploaded(a));
-            read.collect::<Result<Vec<_>, String>>()
-        });
-        match read.await.unwrap_or_else(|error| Err(error.to_string())) {
-            Ok(read) => images.extend(read),
-            Err(error) => return refused(&agent_id, error),
-        }
-    }
+    let images = match prompt_images(
+        daemon.clone(),
+        request.images,
+        request.attachments.as_deref(),
+    )
+    .await
+    {
+        Ok(images) => images,
+        Err(error) => return refused(&agent_id, error),
+    };
     let sent = agents::send_switch(daemon, &agent_id, text, id, images, &switch, queue).await;
     // Left out for an agent gone by now: Paseo's `agent` is optional, not
     // nullable (`messages.ts:5951`; Gemini's M7 review 16).
@@ -673,6 +693,58 @@ async fn withdraw(
         message_id,
         withdrawn: item.is_some(),
         item,
+        reason,
+        error,
+    }
+}
+
+/// `agent.steer.withdraw.request`: takes a held tracked steer back, or says
+/// why it no longer waits (`read`, `released`, `refused`, `not_found`, or an
+/// error).
+async fn withdraw_steer(
+    daemon: &Arc<Daemon>,
+    request: burrow_protocol::steer::SteerWithdrawRequest,
+) -> burrow_protocol::steer::SteerWithdrawResponse {
+    use burrow_protocol::steer::{SteerWithdrawReason, SteerWithdrawResponse};
+    let visible = daemon.read(|store| {
+        store
+            .find_agent(&request.agent_id)
+            .map(|agent| (agent.id.clone(), store.archived.contains_key(&agent.id)))
+    });
+    let (withdrawn, reason, error) = match visible {
+        None => (
+            false,
+            Some(SteerWithdrawReason::Error),
+            Some(format!("Unknown agent '{}'", request.agent_id)),
+        ),
+        Some((_, true)) => (
+            false,
+            Some(SteerWithdrawReason::Error),
+            Some(format!("Agent is archived: {}", request.agent_id)),
+        ),
+        Some((agent_id, false)) => {
+            match agents::withdraw_steer(daemon, &agent_id, &request.message_id).await {
+                agents::SteerWithdrawOutcome::Withdrawn => (true, None, None),
+                agents::SteerWithdrawOutcome::Read => {
+                    (false, Some(SteerWithdrawReason::Read), None)
+                }
+                agents::SteerWithdrawOutcome::Released => {
+                    (false, Some(SteerWithdrawReason::Released), None)
+                }
+                agents::SteerWithdrawOutcome::Refused => {
+                    (false, Some(SteerWithdrawReason::Refused), None)
+                }
+                agents::SteerWithdrawOutcome::NotFound => {
+                    (false, Some(SteerWithdrawReason::NotFound), None)
+                }
+            }
+        }
+    };
+    SteerWithdrawResponse {
+        request_id: request.request_id,
+        agent_id: request.agent_id,
+        message_id: request.message_id,
+        withdrawn,
         reason,
         error,
     }
@@ -749,6 +821,20 @@ pub fn handle(
                 let agent_sender =
                     (request.source_agent_id.as_deref()).filter(|s| !s.trim().is_empty());
                 let requested = request.active_turn_behavior;
+                let images = match prompt_images(
+                    daemon.clone(),
+                    request.images,
+                    request.attachments.as_deref(),
+                )
+                .await
+                {
+                    Ok(images) => images,
+                    Err(error) => {
+                        let payload = json!({"requestId": request.request_id,
+                            "agentId": request.agent_id, "accepted": false, "error": error});
+                        return vec![session("send_agent_message_response", payload)];
+                    }
+                };
                 let from_agent = agent_sender.is_some() || request.source_name.is_some();
                 let behavior = match (from_agent, shape.active_turn_behaviors) {
                     (true, false) => Some(older_agent_sender(requested)),
@@ -762,6 +848,8 @@ pub fn handle(
                         .filter(|_| agent_sender.is_some()),
                     wanted: None,
                     switch: None,
+                    track_steer: request.track_steer == Some(true),
+                    attachments: request.attachments.as_deref(),
                 };
                 let result = match (agent_sender, request.source_name.as_deref()) {
                     (None, Some(name)) => {
@@ -770,7 +858,7 @@ pub fn handle(
                             &request.agent_id,
                             &request.text,
                             request.message_id,
-                            images(request.images),
+                            images,
                             asks,
                             name,
                         )
@@ -782,7 +870,7 @@ pub fn handle(
                             &request.agent_id,
                             &request.text,
                             request.message_id,
-                            images(request.images),
+                            images,
                             asks,
                             agent_sender,
                         )
@@ -811,6 +899,13 @@ pub fn handle(
             spawn(Box::pin(async move {
                 let response = promote(&daemon, request).await;
                 vec![session(queue::PROMOTE_RESPONSE, response)]
+            }))
+        }
+        burrow_protocol::steer::WITHDRAW_REQUEST => {
+            let request: burrow_protocol::steer::SteerWithdrawRequest = parse(message)?;
+            spawn(Box::pin(async move {
+                let response = withdraw_steer(&daemon, request).await;
+                vec![session(burrow_protocol::steer::WITHDRAW_RESPONSE, response)]
             }))
         }
         // `paseo send`, `paseo run` and `paseo wait` wait with it.

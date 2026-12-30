@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::directory::AgentSnapshot;
+use crate::metrics::AgentMetric;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineCursor {
@@ -228,6 +229,9 @@ pub struct TimelineEntry {
     /// Which folding rules merged rows into this entry:
     /// `assistant_merge`, `reasoning_merge`, `tool_lifecycle`, `identity`.
     pub collapsed: Vec<String>,
+    /// Completed-turn metrics stamped on the turn's footer row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<Vec<AgentMetric>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

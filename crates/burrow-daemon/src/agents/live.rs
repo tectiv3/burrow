@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use super::cell::{ActiveRun, AgentCell, Happened, Run, RunState};
-use super::inbox::Facts;
+use super::inbox::{End, Facts};
 use super::permissions::{attention, resolved};
 use super::placement::{AGENT_UNSET, agent_env};
 use super::turn::{CancelCause, Pending, Retire, TurnKey, TurnOutcome};
@@ -42,11 +42,11 @@ pub(super) struct Live {
     pub(super) generation: u64,
     pub(super) commands: mpsc::UnboundedSender<Command>,
     pub(super) provider: Arc<dyn Provider>,
+    /// The provider's own control channel, when it has a native steer queue.
+    pub(super) control: Option<Arc<dyn burrow_provider::SessionControl>>,
     /// Which install of the provider's CLI it runs ([`super::Offered`]).
     pub(super) install: u64,
     pub(super) info: ProviderInfo,
-    /// The live session's control channel, when its provider exposes one.
-    pub(super) control: Option<Arc<dyn SessionControl>>,
     /// The agent's cell, which holds its run ([`Live::run`]).
     pub(super) cell: Arc<AgentCell>,
     /// The run a session has once another has replaced it: its own, so
@@ -211,9 +211,9 @@ pub(super) fn install(
         generation,
         commands,
         provider: offered.provider.clone(),
+        control,
         install: offered.install,
         info: offered.provider.info(),
-        control,
         cell: cell.clone(),
         orphan: Mutex::new(RunState::default()),
         ended: watch::channel(false).0,
@@ -517,7 +517,10 @@ pub(super) fn active_run(live: &Live) -> Option<(String, TurnToken)> {
 }
 
 enum TurnEnd {
-    Completed(Option<Value>),
+    Completed {
+        usage: Option<Value>,
+        metrics: Vec<burrow_provider::metrics::AgentMetric>,
+    },
     Failed {
         error: String,
         code: Option<String>,
@@ -532,7 +535,7 @@ impl TurnEnd {
     /// if someone asked.
     fn outcome(&self, cause: Option<CancelCause>) -> TurnOutcome {
         match self {
-            TurnEnd::Completed(usage) => TurnOutcome::Completed {
+            TurnEnd::Completed { usage, .. } => TurnOutcome::Completed {
                 usage: usage.clone(),
             },
             TurnEnd::Failed {
@@ -549,6 +552,48 @@ impl TurnEnd {
                 reason: reason.clone(),
             },
             TurnEnd::Closed => TurnOutcome::SessionClosed,
+        }
+    }
+}
+
+/// Releases a held steer on a successful turn, or drops the unreleased ones
+/// on any other end, recording undelivered rows and syncing `waitingSteers`
+/// before the turn's terminal state is published.
+fn settle_tracked_steers(
+    daemon: &Daemon,
+    agent_id: &str,
+    live: &Live,
+    state: &mut RunGuard<'_>,
+    successful: bool,
+) {
+    match state {
+        RunGuard::Cell(_) => {
+            if successful {
+                if let Some(prompt) = super::steering::release_one(&mut state.held_steers) {
+                    live.cell.deliver_released_prompt(prompt);
+                }
+            } else {
+                let dropped = super::steering::take_unreleased(&mut state.held_steers);
+                for held in &dropped {
+                    live.cell.end_tracked_steer(
+                        &held.message_id,
+                        End::Undelivered {
+                            reason: super::steering::STEER_DROPPED.to_string(),
+                        },
+                    );
+                }
+                super::steering::record_undelivered(daemon, agent_id, &dropped);
+            }
+            super::steering::sync_waiting_steers(
+                daemon,
+                agent_id,
+                &super::steering::waiting_steers(&state.held_steers),
+            );
+        }
+        RunGuard::Orphan(_) => {
+            let dropped = super::steering::take_unreleased(&mut state.held_steers);
+            super::steering::record_undelivered(daemon, agent_id, &dropped);
+            state.held_steers.clear();
         }
     }
 }
@@ -632,6 +677,8 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
                     agent.last_user_message_at = Some(now.clone());
                     agent.last_activity_at = Some(now);
                 });
+                let mut state = live.run();
+                super::steering::settle_read_guard(daemon, agent_id, &mut state, &message_id);
             }
             steer.answer(answer);
         }
@@ -781,8 +828,18 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
         } => {
             crate::usage::observe(daemon, agent_id, &source_id, &observation);
         }
-        ProviderEvent::TurnCompleted { turn, usage } => {
-            finish_turn(daemon, agent_id, live, turn, TurnEnd::Completed(usage));
+        ProviderEvent::TurnCompleted {
+            turn,
+            usage,
+            metrics,
+        } => {
+            finish_turn(
+                daemon,
+                agent_id,
+                live,
+                turn,
+                TurnEnd::Completed { usage, metrics },
+            );
         }
         ProviderEvent::TurnFailed {
             turn,
@@ -836,12 +893,15 @@ fn finish_turn(
         return;
     };
     let (turn_id, replacing) = (run.turn_id.clone(), run.replacing());
+    let cause = run.cancel.clone();
+    let successful = matches!(&end, TurnEnd::Completed { .. }) && cause.is_none();
+    let outcome = end.outcome(cause.clone());
     // What the turn asked ends with it, however it ended: a turn cut off
     // may end as completed, and its question must not outlive it. What was
     // asked with no turn running is the session's, and stays.
     let provider = live.info.id.clone();
     let deny = match &end {
-        TurnEnd::Completed(_) => "Turn ended",
+        TurnEnd::Completed { .. } => "Turn ended",
         TurnEnd::Failed { .. } => "Turn failed",
         TurnEnd::Canceled(_) => "Interrupted",
         TurnEnd::Closed => SESSION_ENDED,
@@ -853,12 +913,64 @@ fn finish_turn(
         std::mem::take(&mut run.permissions),
         deny,
     );
+    // Held-steer release/drop and their rows belong before the terminal
+    // event and the idle status, so waiters see the end with its state settled.
+    settle_tracked_steers(daemon, agent_id, live, &mut state, successful);
+    let turn_metrics: Vec<burrow_protocol::metrics::AgentMetric> = match &end {
+        TurnEnd::Completed { metrics, .. } => {
+            let model = daemon.read(|store| {
+                store.agent(agent_id).and_then(|agent| {
+                    agent
+                        .runtime_info
+                        .as_ref()
+                        .and_then(|info| info.get("model"))
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.trim().is_empty())
+                        .or(agent.model.as_deref())
+                        .map(str::to_string)
+                })
+            });
+            let with_model =
+                burrow_provider::metrics::with_model_metric(metrics.clone(), model.as_deref());
+            burrow_provider::metrics::sanitize_metrics(with_model)
+                .into_iter()
+                .map(|metric| burrow_protocol::metrics::AgentMetric {
+                    label: metric.label,
+                    value: metric.value,
+                    tone: metric.tone.map(|tone| match tone {
+                        burrow_provider::metrics::MetricTone::Default => {
+                            burrow_protocol::metrics::AgentMetricTone::Default
+                        }
+                        burrow_provider::metrics::MetricTone::Ok => {
+                            burrow_protocol::metrics::AgentMetricTone::Ok
+                        }
+                        burrow_provider::metrics::MetricTone::Warning => {
+                            burrow_protocol::metrics::AgentMetricTone::Warning
+                        }
+                        burrow_provider::metrics::MetricTone::Danger => {
+                            burrow_protocol::metrics::AgentMetricTone::Danger
+                        }
+                    }),
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if !turn_metrics.is_empty() && matches!(end, TurnEnd::Completed { .. }) {
+        daemon.apply(|store| {
+            store.stamp_turn_metrics(agent_id, Some(&turn_id), &turn_metrics);
+            ((), Vec::new())
+        });
+    }
     let event = match &end {
-        TurnEnd::Completed(usage) => {
+        TurnEnd::Completed { usage, .. } => {
             let mut event =
                 json!({"type": "turn_completed", "provider": provider, "turnId": turn_id});
             if let Some(usage) = usage {
                 event["usage"] = usage.clone();
+            }
+            if !turn_metrics.is_empty() {
+                event["metrics"] = serde_json::to_value(&turn_metrics).unwrap_or_default();
             }
             Some(event)
         }
@@ -910,12 +1022,10 @@ fn finish_turn(
     let failed = matches!(end, TurnEnd::Failed { .. });
     // The reply the turn ended with, for lists and searches: a failed turn
     // shows its error instead and keeps the last good reply.
-    let reply = matches!(end, TurnEnd::Completed(_) | TurnEnd::Canceled(_))
+    let reply = matches!(end, TurnEnd::Completed { .. } | TurnEnd::Canceled(_))
         .then(|| daemon.read(|store| super::last_assistant_text(store, agent_id)))
         .filter(|text| !text.trim().is_empty())
         .map(|text| super::preview(&text));
-    let cause = run.cancel.clone();
-    let outcome = end.outcome(cause.clone());
     // Known before the record says the turn ended, so a notice that sees
     // the record learns how (`crate::mcp::finish`).
     if let RunGuard::Cell(_) = &state {
@@ -932,7 +1042,10 @@ fn finish_turn(
         if let Some(reply) = reply {
             agent.last_reply_preview = Some(reply);
         }
-        if let TurnEnd::Completed(Some(usage)) = &end {
+        if let TurnEnd::Completed {
+            usage: Some(usage), ..
+        } = &end
+        {
             let mut merged = agent
                 .last_usage
                 .as_ref()
@@ -1061,6 +1174,7 @@ pub(super) fn abandon_turn(daemon: &Daemon, agent_id: &str, live: &Live, turn_id
     let outcome = TurnOutcome::Undelivered {
         reason: reason.into(),
     };
+    settle_tracked_steers(daemon, agent_id, live, &mut state, false);
     if let RunGuard::Cell(_) = &state {
         live.cell.turn_ended(turn_id, &outcome);
     }

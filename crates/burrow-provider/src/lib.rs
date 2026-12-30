@@ -20,6 +20,7 @@
 pub mod controlled;
 pub mod echo;
 pub mod group;
+pub mod metrics;
 pub mod owner_only;
 pub mod process;
 pub mod sandbox;
@@ -381,6 +382,8 @@ pub enum ProviderEvent {
     TurnCompleted {
         turn: Option<String>,
         usage: Option<Value>,
+        /// Provider-reported turn metrics (`AgentMetric[]`), possibly empty.
+        metrics: Vec<crate::metrics::AgentMetric>,
     },
     TurnFailed {
         turn: Option<String>,

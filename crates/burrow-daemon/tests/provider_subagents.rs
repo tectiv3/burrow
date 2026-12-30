@@ -250,7 +250,7 @@ async fn provider_subagent_wire_lifecycle_and_legacy_turn_speed_filter() {
     assert_eq!(list["parentAgentId"], parent);
     assert_eq!(list["subagents"][0]["id"], "child-1");
     assert_eq!(list["subagents"][0]["capabilities"], json!([]));
-    assert_eq!(list["subagents"][0]["controlChannel"], false);
+    assert_eq!(list["subagents"][0]["controlChannel"], true);
 
     let fetched = wire
         .request(json!({"type": "fetch_agent_request", "agentId": parent}))
@@ -307,7 +307,7 @@ async fn provider_subagent_wire_lifecycle_and_legacy_turn_speed_filter() {
     );
     assert_eq!(timeline["descriptor"]["id"], "child-1");
     assert_eq!(timeline["descriptor"]["capabilities"], json!([]));
-    assert_eq!(timeline["descriptor"]["controlChannel"], false);
+    assert_eq!(timeline["descriptor"]["controlChannel"], true);
     assert!(timeline["descriptor"].get("terminalObservedAt").is_none());
 
     // Completing a row settles its counters and retention stamp.

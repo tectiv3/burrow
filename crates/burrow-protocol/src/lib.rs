@@ -24,6 +24,7 @@ pub mod directory;
 pub mod envelope;
 pub mod hello;
 pub mod labels;
+pub mod metrics;
 pub mod notices;
 pub mod queue;
 pub mod reply;

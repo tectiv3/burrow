@@ -18,14 +18,16 @@
 //! Every wait gives up after [`WITHIN`] and panics with what it waited
 //! for, so a test that goes wrong fails instead of hanging.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::{
-    Capabilities, Command, Image, Mode, Origin, Provider, ProviderError, ProviderEvent,
-    ProviderInfo, Session, SessionSpec, SteerAnswer, TurnToken,
+    Capabilities, Command, ControlFuture, Image, Mode, Origin, Provider, ProviderError,
+    ProviderEvent, ProviderInfo, Session, SessionControl, SessionSpec, SteerAnswer,
+    SubagentControlAction, SubagentControlEntry, SubagentControlOutcome, TurnToken,
 };
 
 /// How long a [`Controller`] or [`Sessions`] waits for the daemon.
@@ -37,6 +39,53 @@ pub struct ControlledProvider {
     /// Its sessions say when they are up ([`Provider::opens_at_start`]):
     /// the test sends `SessionStarted` or `Exited`.
     opens_at_start: bool,
+    accept_steer_withdraw: bool,
+}
+
+#[derive(Debug)]
+struct ControlledControl {
+    accept_steer_withdraw: bool,
+}
+
+impl SessionControl for ControlledControl {
+    fn list_subagent_controls(
+        &self,
+    ) -> ControlFuture<'_, Result<Vec<SubagentControlEntry>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn control_subagent(
+        &self,
+        _action: SubagentControlAction,
+        control_id: &str,
+    ) -> ControlFuture<'_, SubagentControlOutcome> {
+        let id = control_id.to_string();
+        Box::pin(async move {
+            SubagentControlOutcome::Refused {
+                id,
+                code: Some("no_control_channel".into()),
+                reason: "controlled provider has no subagent control".into(),
+            }
+        })
+    }
+
+    fn steer_queue(
+        &self,
+        _id: &str,
+        _text: &str,
+        _images: Vec<Image>,
+    ) -> ControlFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn steer_withdraw(&self, _id: &str) -> ControlFuture<'_, Result<bool, String>> {
+        let accept = self.accept_steer_withdraw;
+        Box::pin(async move { Ok(accept) })
+    }
+
+    fn steer_clear(&self) -> ControlFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// The sessions a [`ControlledProvider`] starts, in the order it starts them.
@@ -76,8 +125,17 @@ impl ControlledProvider {
             info,
             opened,
             opens_at_start,
+            accept_steer_withdraw: true,
         };
         (provider, Sessions(sessions))
+    }
+
+    /// The same, for a provider whose native steer transport refuses
+    /// withdrawals: the held steer stays waiting and reports `refused`.
+    pub fn refusing_steer_withdraw(id: &str) -> (Self, Sessions) {
+        let (mut provider, sessions) = Self::new(id);
+        provider.accept_steer_withdraw = false;
+        (provider, sessions)
     }
 
     /// The same, for a provider whose sessions open by themselves and say
@@ -123,7 +181,9 @@ impl Provider for ControlledProvider {
         Ok(Session {
             commands,
             events: sent,
-            control: None,
+            control: Some(Arc::new(ControlledControl {
+                accept_steer_withdraw: self.accept_steer_withdraw,
+            })),
         })
     }
 }
@@ -299,6 +359,7 @@ impl Controller {
         self.emit(ProviderEvent::TurnCompleted {
             turn: Some(turn.into()),
             usage: None,
+            metrics: Vec::new(),
         });
     }
 

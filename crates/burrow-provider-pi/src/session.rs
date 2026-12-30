@@ -308,6 +308,7 @@ impl<L: Launcher> Session<L> {
                 ProviderEvent::TurnCompleted {
                     turn: Some(turn.token),
                     usage: None,
+                    metrics: Vec::new(),
                 }
             } else {
                 ProviderEvent::TurnFailed {
@@ -473,7 +474,11 @@ impl<L: Launcher> Session<L> {
         if turn.completing {
             // The run is over; only its usage was still to come.
             let turn = self.turn.take().map(|t| t.token);
-            self.emit(ProviderEvent::TurnCompleted { turn, usage: None });
+            self.emit(ProviderEvent::TurnCompleted {
+                turn,
+                usage: None,
+                metrics: Vec::new(),
+            });
             return;
         }
         if self.interrupting.is_some() {
@@ -948,7 +953,11 @@ impl<L: Launcher> Session<L> {
                 if self.turn.as_ref().is_some_and(|t| t.completing) {
                     let turn = self.turn.take().map(|t| t.token);
                     let usage = if ok { usage(data) } else { None };
-                    self.emit(ProviderEvent::TurnCompleted { turn, usage });
+                    self.emit(ProviderEvent::TurnCompleted {
+                        turn,
+                        usage,
+                        metrics: Vec::new(),
+                    });
                 }
             }
             Request::Steer { message_id } => self.emit(ProviderEvent::Steered {

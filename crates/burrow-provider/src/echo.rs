@@ -348,6 +348,7 @@ impl Worker {
                 self.emit(ProviderEvent::TurnCompleted {
                     turn,
                     usage: Some(json!({"inputTokens": 1, "outputTokens": 1})),
+                    metrics: Vec::new(),
                 });
                 true
             }

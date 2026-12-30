@@ -60,6 +60,7 @@ mod queue_sync;
 mod queued;
 mod receipt;
 mod requests;
+mod steering;
 mod switch;
 mod turn;
 pub(crate) mod waiting;
@@ -101,6 +102,53 @@ pub use requests::{
 };
 pub(crate) use switch::recover_all as recover_switches;
 pub(crate) use switch::sent as switch_sent;
+
+/// What withdrawing a tracked steer did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerWithdrawOutcome {
+    Withdrawn,
+    Read,
+    Released,
+    Refused,
+    NotFound,
+}
+
+/// Withdraws the held tracked steer `message_id` for `agent_id`, syncing the
+/// agent's `waitingSteers` snapshot before returning.
+pub(crate) async fn withdraw_steer(
+    daemon: &Daemon,
+    agent_id: &str,
+    message_id: &str,
+) -> SteerWithdrawOutcome {
+    let Some(cell) = daemon.agents.known_cell(agent_id) else {
+        return SteerWithdrawOutcome::NotFound;
+    };
+    // A provider with its own steer queue decides whether the cancel is
+    // accepted; without one the daemon's hold can always drop the steer.
+    // An error from the control channel keeps the steer rather than dropping
+    // it silently, so the sender sees it still waiting.
+    let cancel_accepted = match cell.tracked_steer_state(message_id) {
+        Some(steering::SteerState::Held) => {
+            let control = cell.session().and_then(|live| live.control.clone());
+            match control {
+                Some(control) => control.steer_withdraw(message_id).await.unwrap_or(false),
+                None => true,
+            }
+        }
+        _ => true,
+    };
+    match cell.withdraw_tracked_steer(
+        message_id,
+        || cancel_accepted,
+        |waiting| steering::sync_waiting_steers(daemon, agent_id, waiting),
+    ) {
+        cell::TrackedWithdraw::Withdrawn => SteerWithdrawOutcome::Withdrawn,
+        cell::TrackedWithdraw::Read => SteerWithdrawOutcome::Read,
+        cell::TrackedWithdraw::Released => SteerWithdrawOutcome::Released,
+        cell::TrackedWithdraw::Refused => SteerWithdrawOutcome::Refused,
+        cell::TrackedWithdraw::NotFound => SteerWithdrawOutcome::NotFound,
+    }
+}
 
 use cell::AgentCell;
 use live::Live;
@@ -789,6 +837,7 @@ mod tests {
             item,
             turn_id: Some("t".into()),
             timestamp: String::new(),
+            turn_metrics: None,
         }
     }
 

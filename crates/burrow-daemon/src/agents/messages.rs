@@ -18,13 +18,14 @@
 //! its run directly. A queued prompt is saved before
 //! its sender is answered, and outlives a restart ([`super::queue`]).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use burrow_provider::Image;
 use tokio::time::Instant;
 
-use super::cell::Admitted;
+use super::cell::{Admitted, TrackedHold};
 use super::envelope::Body;
 use super::inbox::{End, How, Prompt, Sender, Switch, is_command};
 use super::prompts::Stand;
@@ -238,6 +239,10 @@ pub struct Asks<'a> {
     /// The provider the chat moves to before the prompt runs, on it
     /// (`agent.provider.switch.request`).
     pub switch: Option<&'a Switch>,
+    /// Hold this steer in `waitingSteers` until a turn boundary.
+    pub track_steer: bool,
+    /// Attachments as sent, for the waiting steer client can edit.
+    pub attachments: Option<&'a [serde_json::Value]>,
 }
 
 /// [`Asks::wanted`]: asked under the agent's queue's lock, so it may take
@@ -615,6 +620,22 @@ async fn deliver(
     let mut body = Body::new(daemon, &from, server, &client_message_id, text);
     body.fingerprint = fingerprint;
     let body = body.with_images(&from, images, kept);
+    let track_steer =
+        asks.track_steer && matches!(&from, Sender::Person) && requested == Some("steer");
+    let held_attachments = asks
+        .attachments
+        .filter(|list| !list.is_empty())
+        .map(|list| {
+            list.iter()
+                .filter_map(|attachment| attachment.as_object())
+                .map(|object| {
+                    object
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .collect::<Vec<_>>()
+        });
     let prompt = Prompt {
         id: client_message_id.clone(),
         // A notice leaves an archived recipient archived.
@@ -626,6 +647,24 @@ async fn deliver(
         mode: mode.map(str::to_string),
         switch: asks.switch.cloned().map(Box::new),
     };
+    if track_steer {
+        let sent_at = crate::clock::now_iso();
+        let held =
+            cell.hold_tracked_steer(&prompt, fingerprint, sent_at, held_attachments, |waiting| {
+                super::steering::sync_waiting_steers(daemon, &agent_id, waiting)
+            })?;
+        match held {
+            TrackedHold::Held => {
+                drop(in_line);
+                return Ok(delivered(Delivery::Queued, None, None));
+            }
+            TrackedHold::Duplicate => {
+                drop(in_line);
+                return Ok(delivered(Delivery::Duplicate, None, None));
+            }
+            TrackedHold::NotRunning => {}
+        }
+    }
     let steer = can_steer(daemon, &agent_id);
     let wanted = asks.wanted.map(|wanted| wanted.0);
     let admitted = cell.admit_wanted(prompt, requested, steer, fingerprint, wanted);

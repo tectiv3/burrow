@@ -14,6 +14,7 @@
 //! control request the adapter wrote. Real transcripts recorded with
 //! `BURROW_CLAUDE_TRACE` have the same `dir`/`frame` shape.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -140,7 +141,42 @@ struct Played {
     resumes: Vec<Option<String>>,
 }
 
+/// A clock that hands out the fixture's scripted milliseconds in order, so
+/// replay timing tests are independent of wall-clock jitter.
+#[derive(Clone, Default)]
+struct ScriptedClock(Arc<Mutex<VecDeque<f64>>>);
+
+impl ScriptedClock {
+    fn push(&self, ms: f64) {
+        self.0.lock().unwrap().push_back(ms);
+    }
+
+    fn reader(&self) -> Arc<dyn Fn() -> f64 + Send + Sync> {
+        let queue = self.0.clone();
+        Arc::new(move || {
+            queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the test ran out of scripted clock readings")
+        })
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
 async fn play(fixture: &str, resume: Option<&str>, mode: Option<&str>) -> Played {
+    play_with_clock(fixture, resume, mode, None).await
+}
+
+async fn play_with_clock(
+    fixture: &str,
+    resume: Option<&str>,
+    mode: Option<&str>,
+    clock: Option<ScriptedClock>,
+) -> Played {
     let (launches_tx, mut launches) = mpsc::unbounded_channel();
     let resumes = Arc::new(Mutex::new(Vec::new()));
     let launcher = FakeLauncher {
@@ -152,7 +188,10 @@ async fn play(fixture: &str, resume: Option<&str>, mode: Option<&str>) -> Played
         mode: mode.map(str::to_string),
         ..Settings::default()
     };
-    let session = Session::new(launcher, settings, resume.map(str::to_string), events_tx);
+    let mut session = Session::new(launcher, settings, resume.map(str::to_string), events_tx);
+    if let Some(clock) = &clock {
+        session = session.with_clock(clock.reader());
+    }
     let (commands, command_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(session.run(command_rx));
 
@@ -164,6 +203,13 @@ async fn play(fixture: &str, resume: Option<&str>, mode: Option<&str>) -> Played
         }
         let step: Value =
             serde_json::from_str(line).unwrap_or_else(|e| panic!("line {number}: {e}"));
+        if let Some(ms) = step.get("clock") {
+            clock
+                .as_ref()
+                .expect("a clock step needs a scripted clock")
+                .push(ms.as_f64().expect("clock milliseconds"));
+            continue;
+        }
         if let Some(spec) = step.get("cmd") {
             commands.send(command(spec)).unwrap();
             continue;
@@ -1228,4 +1274,63 @@ async fn a_steer_into_a_turn_claude_began_goes_with_that_turn() {
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn replayed_turns_report_request_speed_and_result_metrics() {
+    let clock = ScriptedClock::default();
+    let played = play_with_clock(
+        include_str!("fixtures/turn_metrics.jsonl"),
+        None,
+        None,
+        Some(clock.clone()),
+    )
+    .await;
+    assert_eq!(clock.remaining(), 0, "unused scripted clock readings");
+    let completed: Vec<Value> = played
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TurnCompleted { metrics, .. } => {
+                Some(serde_json::to_value(metrics).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2, "{:?}", played.events);
+    assert_eq!(
+        completed[0],
+        json!([
+            {"label": "Model", "value": "claude-haiku-4-5"},
+            {"label": "Speed", "value": "~100 tok/s"},
+            {"label": "Elapsed", "value": "5.0s"},
+            {"label": "Model time", "value": "2.0s"},
+            {"label": "TTFT", "value": "0.8s"},
+            {"label": "Steps", "value": "2"},
+            {"label": "Tokens", "value": "1.0K ↑ · 200 ↓"},
+            {"label": "Cache", "value": "75%", "tone": "ok"}
+        ])
+    );
+    assert_eq!(
+        completed[1],
+        json!([
+            {"label": "Model", "value": "claude-haiku-4-5"},
+            {"label": "Speed", "value": "~125 tok/s"},
+            {"label": "Elapsed", "value": "3.0s"},
+            {"label": "Model time", "value": "2.0s"},
+            {"label": "TTFT", "value": "0.4s"},
+            {"label": "Tokens", "value": "100 ↑ · 250 ↓"},
+            {"label": "Cache", "value": "75%", "tone": "ok"},
+            {"label": "Cost", "value": "$0.008"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_claude_turn_reports_no_metrics() {
+    let played = play(include_str!("fixtures/interrupt.jsonl"), None, None).await;
+    assert!(played.events.iter().all(|event| match event {
+        ProviderEvent::TurnCompleted { metrics, .. } => metrics.is_empty(),
+        _ => true,
+    }));
 }

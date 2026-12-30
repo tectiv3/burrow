@@ -1175,6 +1175,7 @@ impl burrow_provider::Provider for SessionReported {
                         let _ = events.send(ProviderEvent::TurnCompleted {
                             turn: Some(turn_id),
                             usage: None,
+                            metrics: Vec::new(),
                         });
                     }
                     Command::Shutdown => break,

@@ -23,7 +23,7 @@
 //! background terminals come between. Real transcripts recorded with `BURROW_CODEX_TRACE` have
 //! the same `dir`/`frame` shape.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -193,7 +193,41 @@ fn setup(kind: &str) -> Vec<Value> {
     steps
 }
 
+/// A clock that hands out the fixture's scripted milliseconds in order, so
+/// replay timing tests are independent of wall-clock jitter.
+#[derive(Clone, Default)]
+struct ScriptedClock(Arc<Mutex<VecDeque<f64>>>);
+
+impl ScriptedClock {
+    fn push(&self, ms: f64) {
+        self.0.lock().unwrap().push_back(ms);
+    }
+
+    fn reader(&self) -> Arc<dyn Fn() -> f64 + Send + Sync> {
+        let queue = self.0.clone();
+        Arc::new(move || {
+            queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the test ran out of scripted clock readings")
+        })
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
 async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
+    play_with_clock(fixture, resume, None).await
+}
+
+async fn play_with_clock(
+    fixture: &str,
+    resume: Option<&str>,
+    clock: Option<ScriptedClock>,
+) -> Vec<ProviderEvent> {
     let (launches_tx, mut launches) = mpsc::unbounded_channel();
     let launcher = FakeLauncher {
         launches: launches_tx,
@@ -208,13 +242,16 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
         ..Settings::default()
     };
     let catalog = Arc::new(Mutex::new(Catalog::default()));
-    let session = Session::new(
+    let mut session = Session::new(
         launcher,
         settings,
         resume.map(str::to_string),
         catalog,
         events_tx,
     );
+    if let Some(clock) = &clock {
+        session = session.with_clock(clock.reader());
+    }
     let (commands, command_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(session.run(command_rx));
 
@@ -238,6 +275,13 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
     for (number, step) in steps {
         if let Some(rows) = step.get("terminals") {
             terminals = rows.clone();
+            continue;
+        }
+        if let Some(ms) = step.get("clock") {
+            clock
+                .as_ref()
+                .expect("a clock step needs a scripted clock")
+                .push(ms.as_f64().expect("clock milliseconds"));
             continue;
         }
         if let Some(spec) = step.get("cmd") {
@@ -432,7 +476,7 @@ async fn a_text_turn_streams_once() {
     );
     assert!(matches!(
         e.iter().rev().find(|x| !matches!(x, ProviderEvent::Exited { .. })),
-        Some(ProviderEvent::TurnCompleted { turn: Some(t), usage: Some(u) })
+        Some(ProviderEvent::TurnCompleted { turn: Some(t), usage: Some(u), .. })
             if t == "codex-turn-1" && *u == usage
     ));
 }
@@ -1159,4 +1203,61 @@ async fn a_thread_held_elsewhere_for_good_fails_the_turn_saying_so() {
     });
     let failed = failed.expect("the waiting turn fails");
     assert!(failed.contains("Another Codex has it open"), "{failed}");
+}
+
+#[tokio::test]
+async fn replayed_turns_report_codex_turn_meter_metrics() {
+    let clock = ScriptedClock::default();
+    let events = play_with_clock(
+        include_str!("fixtures/turn_metrics.jsonl"),
+        None,
+        Some(clock.clone()),
+    )
+    .await;
+    assert_eq!(clock.remaining(), 0, "unused scripted clock readings");
+    let completed: Vec<Value> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TurnCompleted { metrics, .. } => {
+                Some(serde_json::to_value(metrics).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2, "{events:?}");
+    assert_eq!(
+        completed[0],
+        json!([
+            {"label": "Model", "value": "gpt-6-luna"},
+            {"label": "Speed", "value": "~200 tok/s"},
+            {"label": "Elapsed", "value": "6.0s"},
+            {"label": "Model time", "value": "0.5s"},
+            {"label": "Tool time", "value": "0.5s"},
+            {"label": "Tokens", "value": "600 ↑ · 100 ↓"},
+            {"label": "Cache", "value": "40%"}
+        ])
+    );
+    assert_eq!(
+        completed[1],
+        json!([
+            {"label": "Model", "value": "gpt-6-luna"},
+            {"label": "Speed", "value": "~200 tok/s"},
+            {"label": "Elapsed", "value": "8.0s"},
+            {"label": "Model time", "value": "1.0s"},
+            {"label": "Tool time", "value": "1.0s"},
+            {"label": "Tokens", "value": "800 ↑ · 200 ↓"},
+            {"label": "Cache", "value": "20%"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_codex_turn_reports_no_metrics() {
+    let events = play(include_str!("fixtures/interrupt.jsonl"), None).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "an interrupted turn completed: {events:?}"
+    );
 }

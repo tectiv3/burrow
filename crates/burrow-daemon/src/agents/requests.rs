@@ -295,6 +295,16 @@ pub async fn archive(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> 
         ((), Vec::new())
     });
     let cleared = cell.archived();
+    let dropped = cell.drain_tracked_steers();
+    for held in &dropped {
+        cell.end_tracked_steer(
+            &held.message_id,
+            super::inbox::End::Undelivered {
+                reason: super::steering::STEER_DROPPED.to_string(),
+            },
+        );
+    }
+    super::steering::record_undelivered(daemon, &agent_id, &dropped);
     cell.cleared().await;
     crate::mcp::finish::recipient_closed(daemon, &cleared, Closure::Archived);
     // Its schedules end, as Paseo's `completeForAgent`.

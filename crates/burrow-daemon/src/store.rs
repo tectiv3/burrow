@@ -16,6 +16,7 @@ use burrow_protocol::directory::{
     ProjectKind, ProjectPlacement, StateBucket, SyncCursor, SyncMeta, SyncMode, SyncReason,
     SyncRemoval, WorkspaceDescriptor, WorkspaceKind, WorktreeStat,
 };
+use burrow_protocol::metrics::AgentMetric;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1475,6 +1476,23 @@ impl Store {
             epoch: timeline.epoch.clone(),
             row,
         })
+    }
+
+    /// Stamps completed-turn metrics onto the turn's footer row and persists it.
+    pub fn stamp_turn_metrics(
+        &mut self,
+        agent_id: &str,
+        turn_id: Option<&str>,
+        metrics: &[AgentMetric],
+    ) -> Option<Row> {
+        let timeline = self.timelines.get_mut(agent_id)?;
+        let epoch = timeline.epoch.clone();
+        let seq = timeline.stamp_turn_metrics(turn_id, metrics)?;
+        let row = timeline.rows().iter().find(|row| row.seq == seq)?.clone();
+        if let Some(persist) = &self.persist {
+            persist.stamp_row(agent_id, &epoch, seq, metrics.to_vec());
+        }
+        Some(row)
     }
 
     /// `fetch_agent_request` lookup: a full id, a unique id prefix, or an
