@@ -1,6 +1,6 @@
 //! The client's first frame.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// `WSHelloMessageSchema`. Unknown top-level fields are ignored, as in Paseo
@@ -15,9 +15,35 @@ pub struct Hello {
     pub app_version: Option<String>,
     #[serde(default)]
     pub auth: Option<Value>,
+    #[serde(default)]
+    pub device: Option<HelloDevice>,
+    #[serde(default)]
+    pub invite: Option<String>,
     /// Booleans keyed by capability name; unknown keys are kept.
     #[serde(default)]
     pub capabilities: Option<Map<String, Value>>,
+}
+
+/// `WSHelloMessageSchema.device`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloDevice {
+    pub alg: DeviceAlg,
+    pub public_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// The only device key algorithm the protocol defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceAlg {
+    #[serde(rename = "ed25519")]
+    Ed25519,
+}
+
+/// Paseo's `.max()` caps use JavaScript string length (UTF-16 code units).
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -40,7 +66,33 @@ impl Hello {
         if frame.get("auth").is_some_and(Value::is_null) {
             return Err("auth must be an object, not null".into());
         }
-        serde_json::from_value(frame).map_err(|err| err.to_string())
+        for field in ["device", "invite"] {
+            if frame.get(field).is_some_and(Value::is_null) {
+                return Err(format!("{field} must not be null"));
+            }
+        }
+        if frame
+            .get("device")
+            .and_then(Value::as_object)
+            .and_then(|device| device.get("label"))
+            .is_some_and(Value::is_null)
+        {
+            return Err("device.label must be a string, not null".into());
+        }
+        let hello: Self = serde_json::from_value(frame).map_err(|err| err.to_string())?;
+        if let Some(device) = &hello.device
+            && let Some(label) = &device.label
+            && utf16_len(label) > 128
+        {
+            return Err("device.label must be at most 128 characters".into());
+        }
+        if let Some(invite) = &hello.invite {
+            let length = utf16_len(invite);
+            if !(1..=256).contains(&length) {
+                return Err("invite must be 1 to 256 characters".into());
+            }
+        }
+        Ok(hello)
     }
 
     /// The session identity: the clientId, trimmed.
@@ -63,13 +115,18 @@ impl Hello {
 
     /// The client asked for `hello.rejected` before an auth or protocol close.
     pub fn wants_rejection_frame(&self) -> bool {
-        self.auth.is_some() || self.has(capability::HELLO_REJECTION)
+        self.auth.is_some()
+            || self.has(capability::HELLO_REJECTION)
+            || self.has(capability::EVOLVABLE_HELLO_REJECTION)
     }
 }
 
 /// Client capability names (`packages/protocol/src/client-capabilities.ts`).
 pub mod capability {
     pub const HELLO_REJECTION: &str = "hello_rejection";
+    pub const EVOLVABLE_HELLO_REJECTION: &str = "evolvable_hello_rejection";
+    pub const DEVICE_AUTH: &str = "device_auth";
+    pub const KEEPS_HOST_PASSWORD: &str = "keeps_host_password";
     pub const OWNED_SUBSCRIPTIONS: &str = "owned_subscriptions";
     pub const ALL_PROVIDERS: &str = "all_providers";
     pub const EXPLICIT_EVENT_SUBSCRIPTIONS: &str = "explicit_event_subscriptions";
@@ -133,5 +190,102 @@ mod tests {
         bad_type["clientId"] = json!("c");
         bad_type["clientType"] = json!("toaster");
         assert!(Hello::from_frame(bad_type).is_err());
+    }
+
+    #[test]
+    fn parses_device_and_invite_and_ignores_unknown_fields() {
+        let hello = Hello::from_frame(json!({
+            "type": "hello", "clientId": "cid", "clientType": "mobile",
+            "protocolVersion": 1,
+            "device": {
+                "alg": "ed25519", "publicKeyB64": "AAAA",
+                "label": "My Phone", "future": true,
+            },
+            "invite": "paseo_inv_example",
+            "capabilities": {
+                "device_auth": true,
+                "keeps_host_password": true,
+                "hello_rejection": true,
+                "evolvable_hello_rejection": true,
+                "unknown_capability": 1,
+            },
+            "futureTopLevel": {"anything": true},
+        }))
+        .unwrap();
+        assert_eq!(
+            hello.device,
+            Some(HelloDevice {
+                alg: DeviceAlg::Ed25519,
+                public_key_b64: "AAAA".into(),
+                label: Some("My Phone".into()),
+            })
+        );
+        assert_eq!(hello.invite.as_deref(), Some("paseo_inv_example"));
+        assert!(hello.has(capability::DEVICE_AUTH));
+        assert!(hello.has(capability::KEEPS_HOST_PASSWORD));
+        assert!(hello.has(capability::HELLO_REJECTION));
+        assert!(hello.has(capability::EVOLVABLE_HELLO_REJECTION));
+        assert!(hello.wants_rejection_frame());
+    }
+
+    #[test]
+    fn optional_device_and_invite_may_be_absent() {
+        let hello = Hello::from_frame(json!({
+            "type": "hello", "clientId": "cid", "clientType": "cli",
+            "protocolVersion": 1,
+        }))
+        .unwrap();
+        assert_eq!(hello.device, None);
+        assert_eq!(hello.invite, None);
+    }
+
+    #[test]
+    fn validates_device_and_invite_shapes() {
+        let base = |extra: Value| {
+            let mut hello = json!({
+                "type": "hello", "clientId": "cid", "clientType": "cli",
+                "protocolVersion": 1,
+            });
+            hello
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            hello
+        };
+        assert!(
+            Hello::from_frame(base(json!({
+                "device": {"alg": "x25519", "publicKeyB64": "AAAA"},
+            })))
+            .is_err()
+        );
+        assert!(
+            Hello::from_frame(base(json!({
+                "device": {"alg": "ed25519"},
+            })))
+            .is_err()
+        );
+        assert!(Hello::from_frame(base(json!({"device": null}))).is_err());
+        assert!(
+            Hello::from_frame(base(json!({
+                "device": {"alg": "ed25519", "publicKeyB64": "AAAA", "label": null},
+            })))
+            .is_err()
+        );
+        assert!(
+            Hello::from_frame(base(json!({
+                "device": {"alg": "ed25519", "publicKeyB64": "AAAA", "label": "x".repeat(129)},
+            })))
+            .is_err()
+        );
+        assert!(
+            Hello::from_frame(base(json!({
+                "device": {"alg": "ed25519", "publicKeyB64": "AAAA", "label": "x".repeat(128)},
+            })))
+            .is_ok()
+        );
+        assert!(Hello::from_frame(base(json!({"invite": ""}))).is_err());
+        assert!(Hello::from_frame(base(json!({"invite": null}))).is_err());
+        assert!(Hello::from_frame(base(json!({"invite": "x".repeat(257)}))).is_err());
+        assert!(Hello::from_frame(base(json!({"invite": "x".repeat(256)}))).is_ok());
     }
 }

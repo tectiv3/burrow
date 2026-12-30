@@ -20,6 +20,7 @@ pub mod commits;
 pub mod connection;
 pub mod daemon;
 pub mod daemon_requests;
+pub mod device_auth;
 pub mod discovery;
 pub mod find;
 pub mod git;

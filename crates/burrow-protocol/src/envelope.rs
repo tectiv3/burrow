@@ -1,9 +1,9 @@
 //! Frame-level envelopes in both directions.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::hello::Hello;
+use crate::hello::{DeviceAlg, Hello};
 
 /// A parsed inbound text frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,12 +82,23 @@ pub fn pong() -> Value {
     json!({ "type": "pong" })
 }
 
+pub const HELLO_CHALLENGE: &str = "hello.challenge";
+pub const HELLO_PROOF: &str = "hello.proof";
+pub const HELLO_REJECTED: &str = "hello.rejected";
+
 /// Why a hello was refused (`hello.rejected.reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     PasswordRequired,
     IncorrectPassword,
     IncompatibleProtocol,
+    AuthRequired,
+    InvalidCredential,
+    CredentialRevoked,
+    InvalidInvite,
+    InviteExpired,
+    InviteUsed,
+    AccountRevoked,
 }
 
 impl RejectReason {
@@ -96,14 +107,164 @@ impl RejectReason {
             RejectReason::PasswordRequired => "password_required",
             RejectReason::IncorrectPassword => "incorrect_password",
             RejectReason::IncompatibleProtocol => "incompatible_protocol",
+            RejectReason::AuthRequired => "auth_required",
+            RejectReason::InvalidCredential => "invalid_credential",
+            RejectReason::CredentialRevoked => "credential_revoked",
+            RejectReason::InvalidInvite => "invalid_invite",
+            RejectReason::InviteExpired => "invite_expired",
+            RejectReason::InviteUsed => "invite_used",
+            RejectReason::AccountRevoked => "account_revoked",
+        }
+    }
+
+    /// What the client may retry with (`AccessService.acceptedAuthMethods`).
+    pub fn accepts(self, password_configured: bool) -> &'static [&'static str] {
+        match self {
+            RejectReason::PasswordRequired | RejectReason::IncorrectPassword => &["password"],
+            RejectReason::AuthRequired
+            | RejectReason::InvalidCredential
+            | RejectReason::CredentialRevoked => {
+                if password_configured {
+                    &["password", "device_auth", "invite"]
+                } else {
+                    &["device_auth", "invite"]
+                }
+            }
+            RejectReason::InvalidInvite
+            | RejectReason::InviteExpired
+            | RejectReason::InviteUsed => &["invite"],
+            RejectReason::AccountRevoked => &["device_auth", "invite"],
+            RejectReason::IncompatibleProtocol => &[],
         }
     }
 }
 
-/// The bare frame sent before closing a refused socket, when the hello asked
-/// for it (`capabilities.hello_rejection` or an `auth` block).
+/// `hello.rejected.action`, shape of an `open_url` action
+/// (`HelloRejectedOpenUrlActionSchema`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloRejectedAction {
+    #[serde(rename = "type")]
+    pub kind: HelloRejectedActionType,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelloRejectedActionType {
+    #[default]
+    OpenUrl,
+}
+
+impl HelloRejectedAction {
+    pub fn open_url(url: impl Into<String>, label: Option<impl Into<String>>) -> Self {
+        Self {
+            kind: HelloRejectedActionType::OpenUrl,
+            url: url.into(),
+            label: label.map(Into::into),
+        }
+    }
+
+    pub fn into_value(self) -> Value {
+        serde_json::to_value(self).expect("action serializes")
+    }
+}
+
+/// The bare frame sent before closing a refused socket. This legacy one-argument
+/// form keeps the old `["password"]` accepts list for callers that predate the
+/// access-control reasons; new callers use [`hello_rejected_with`].
 pub fn hello_rejected(reason: RejectReason) -> Value {
-    json!({ "type": "hello.rejected", "reason": reason.as_str(), "accepts": ["password"] })
+    json!({ "type": HELLO_REJECTED, "reason": reason.as_str(), "accepts": ["password"] })
+}
+
+/// A `hello.rejected` frame with Paseo's full shape. `accepts` is serialized
+/// verbatim; `message` and `action` are omitted when absent.
+pub fn hello_rejected_with(
+    reason: RejectReason,
+    accepts: &[&str],
+    message: Option<&str>,
+    action: Option<Value>,
+) -> Value {
+    let mut frame = Map::new();
+    frame.insert("type".into(), HELLO_REJECTED.into());
+    frame.insert("reason".into(), reason.as_str().into());
+    frame.insert(
+        "accepts".into(),
+        Value::Array(accepts.iter().map(|value| (*value).into()).collect()),
+    );
+    if let Some(message) = message {
+        frame.insert("message".into(), message.into());
+    }
+    if let Some(action) = action {
+        frame.insert("action".into(), action);
+    }
+    Value::Object(frame)
+}
+
+/// `hello.challenge` payload. `serverId` is optional in the schema for older
+/// daemons, but [`hello_challenge`] always emits it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloChallenge {
+    pub nonce: String,
+    pub daemon_public_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+}
+
+impl HelloChallenge {
+    pub fn frame(&self) -> Value {
+        let mut frame = serde_json::to_value(self).expect("challenge serializes");
+        frame["type"] = HELLO_CHALLENGE.into();
+        frame
+    }
+}
+
+/// The daemon's `hello.challenge` frame, with `serverId` always present.
+pub fn hello_challenge(
+    nonce: impl Into<String>,
+    daemon_public_key_b64: impl Into<String>,
+    server_id: impl Into<String>,
+) -> Value {
+    HelloChallenge {
+        nonce: nonce.into(),
+        daemon_public_key_b64: daemon_public_key_b64.into(),
+        server_id: Some(server_id.into()),
+    }
+    .frame()
+}
+
+/// `hello.proof` payload (`WSHelloProofMessageSchema`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloProof {
+    pub alg: DeviceAlg,
+    pub signature_b64: String,
+}
+
+impl HelloProof {
+    pub fn from_frame(value: Value) -> Result<Self, String> {
+        if value.get("type").and_then(Value::as_str) != Some(HELLO_PROOF) {
+            return Err("expected a hello.proof frame".into());
+        }
+        serde_json::from_value(value).map_err(|err| err.to_string())
+    }
+
+    pub fn frame(&self) -> Value {
+        let mut frame = serde_json::to_value(self).expect("proof serializes");
+        frame["type"] = HELLO_PROOF.into();
+        frame
+    }
+}
+
+/// The client's `hello.proof` frame with the only supported algorithm.
+pub fn hello_proof(signature_b64: impl Into<String>) -> Value {
+    HelloProof {
+        alg: DeviceAlg::Ed25519,
+        signature_b64: signature_b64.into(),
+    }
+    .frame()
 }
 
 /// A correlated failure: `rpc_error`.
@@ -235,5 +396,152 @@ mod tests {
         };
         assert_eq!(request_id(&message), Some("r1"));
         assert_eq!(unwrap_session(&json!({"type": "pong"}))["type"], "pong");
+    }
+
+    #[test]
+    fn every_reject_reason_has_its_wire_name() {
+        let cases = [
+            (RejectReason::PasswordRequired, "password_required"),
+            (RejectReason::IncorrectPassword, "incorrect_password"),
+            (RejectReason::IncompatibleProtocol, "incompatible_protocol"),
+            (RejectReason::AuthRequired, "auth_required"),
+            (RejectReason::InvalidCredential, "invalid_credential"),
+            (RejectReason::CredentialRevoked, "credential_revoked"),
+            (RejectReason::InvalidInvite, "invalid_invite"),
+            (RejectReason::InviteExpired, "invite_expired"),
+            (RejectReason::InviteUsed, "invite_used"),
+            (RejectReason::AccountRevoked, "account_revoked"),
+        ];
+        for (reason, expected) in cases {
+            assert_eq!(reason.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn accepts_matrix_matches_paseo() {
+        for reason in [
+            RejectReason::PasswordRequired,
+            RejectReason::IncorrectPassword,
+        ] {
+            assert_eq!(reason.accepts(true), &["password"]);
+            assert_eq!(reason.accepts(false), &["password"]);
+        }
+        for reason in [
+            RejectReason::AuthRequired,
+            RejectReason::InvalidCredential,
+            RejectReason::CredentialRevoked,
+        ] {
+            assert_eq!(reason.accepts(true), &["password", "device_auth", "invite"]);
+            assert_eq!(reason.accepts(false), &["device_auth", "invite"]);
+        }
+        for reason in [
+            RejectReason::InvalidInvite,
+            RejectReason::InviteExpired,
+            RejectReason::InviteUsed,
+        ] {
+            assert_eq!(reason.accepts(true), &["invite"]);
+        }
+        assert_eq!(
+            RejectReason::AccountRevoked.accepts(true),
+            &["device_auth", "invite"]
+        );
+        assert_eq!(
+            RejectReason::IncompatibleProtocol.accepts(true),
+            &[] as &[&str]
+        );
+    }
+
+    #[test]
+    fn legacy_rejected_frame_is_unchanged() {
+        assert_eq!(
+            hello_rejected(RejectReason::IncorrectPassword),
+            json!({
+                "type": "hello.rejected",
+                "reason": "incorrect_password",
+                "accepts": ["password"],
+            })
+        );
+    }
+
+    #[test]
+    fn rejected_frame_carries_optional_message_and_action() {
+        let action = HelloRejectedAction::open_url("https://example.test/help", Some("Help"));
+        let frame = hello_rejected_with(
+            RejectReason::AuthRequired,
+            RejectReason::AuthRequired.accepts(false),
+            Some("An invite is required"),
+            Some(action.into_value()),
+        );
+        assert_eq!(
+            frame,
+            json!({
+                "type": "hello.rejected",
+                "reason": "auth_required",
+                "accepts": ["device_auth", "invite"],
+                "message": "An invite is required",
+                "action": {
+                    "type": "open_url",
+                    "url": "https://example.test/help",
+                    "label": "Help",
+                },
+            })
+        );
+        let bare = hello_rejected_with(
+            RejectReason::InvalidCredential,
+            &["device_auth"],
+            None,
+            None,
+        );
+        assert_eq!(
+            bare,
+            json!({
+                "type": "hello.rejected",
+                "reason": "invalid_credential",
+                "accepts": ["device_auth"],
+            })
+        );
+        assert!(bare.get("message").is_none());
+        assert!(bare.get("action").is_none());
+    }
+
+    #[test]
+    fn challenge_and_proof_round_trip() {
+        let challenge = hello_challenge("nonce-b64", "daemon-key-b64", "srv_abc");
+        assert_eq!(
+            challenge,
+            json!({
+                "type": "hello.challenge",
+                "nonce": "nonce-b64",
+                "daemonPublicKeyB64": "daemon-key-b64",
+                "serverId": "srv_abc",
+            })
+        );
+        let parsed: HelloChallenge = serde_json::from_value(challenge).unwrap();
+        assert_eq!(parsed.server_id.as_deref(), Some("srv_abc"));
+        assert_eq!(parsed.frame()["type"], "hello.challenge");
+
+        let proof = hello_proof("signature-b64");
+        assert_eq!(
+            proof,
+            json!({
+                "type": "hello.proof",
+                "alg": "ed25519",
+                "signatureB64": "signature-b64",
+            })
+        );
+        let parsed = HelloProof::from_frame(proof.clone()).unwrap();
+        assert_eq!(parsed.alg, DeviceAlg::Ed25519);
+        assert_eq!(parsed.signature_b64, "signature-b64");
+        assert_eq!(parsed.frame(), proof);
+        assert!(
+            HelloProof::from_frame(
+                json!({"type": "hello.proof", "alg": "x25519", "signatureB64": "x"})
+            )
+            .is_err()
+        );
+        assert!(
+            HelloProof::from_frame(json!({"type": "ping", "alg": "ed25519", "signatureB64": "x"}))
+                .is_err()
+        );
     }
 }

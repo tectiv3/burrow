@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod barrier;
 pub mod checkout_commits;
 pub mod codes;

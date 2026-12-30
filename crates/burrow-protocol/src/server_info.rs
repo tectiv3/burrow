@@ -1,6 +1,6 @@
 //! The welcome frame: a `status` session message with `status: "server_info"`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::PROTOCOL_VERSION;
@@ -168,6 +168,11 @@ pub mod feature {
     pub const PROVIDER_USAGE_LIST: &str = "providerUsageList";
     /// `status.usage_report_changed` live observations.
     pub const USAGE_REPORT_UPDATES: &str = "usageReportUpdates";
+    /// The daemon has accounts and access RPCs (`access.*`).
+    pub const DAEMON_ACCOUNTS: &str = "daemonAccounts";
+    /// Host password and invite policy are independent: protected mode can be
+    /// turned on or off while a password is configured.
+    pub const INDEPENDENT_HOST_PASSWORD: &str = "independentHostPassword";
 }
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -231,7 +236,34 @@ pub const P0_FEATURES: &[&str] = &[
     feature::USAGE_SOURCES,
     feature::PROVIDER_USAGE_LIST,
     feature::USAGE_REPORT_UPDATES,
+    // Invite access control, including independent host passwords.
+    feature::DAEMON_ACCOUNTS,
+    feature::INDEPENDENT_HOST_PASSWORD,
 ];
+
+/// `server_info.currentAccount`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentAccount {
+    pub id: String,
+    pub label: String,
+    /// Serialized as `null` when the account has no avatar revision.
+    pub avatar_revision: Option<String>,
+}
+
+impl CurrentAccount {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        avatar_revision: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            avatar_revision,
+        }
+    }
+}
 
 /// `ServerInfoStatusPayloadSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -248,6 +280,18 @@ pub struct ServerInfo {
     pub commit: Option<String>,
     pub permissions: Vec<String>,
     pub desktop_managed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_managed_by_env: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credential_auth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_account: Option<CurrentAccount>,
+    /// Always on the wire: `null` when the connection was admitted without a
+    /// device credential.
+    #[serde(default)]
+    pub current_credential_id: Option<String>,
     pub features: Map<String, Value>,
 }
 
@@ -262,6 +306,11 @@ impl ServerInfo {
             commit: None,
             permissions: OWNER_PERMISSIONS.iter().map(|p| p.to_string()).collect(),
             desktop_managed: false,
+            password_configured: None,
+            password_managed_by_env: None,
+            local_credential_auth: None,
+            current_account: None,
+            current_credential_id: None,
             features: P0_FEATURES
                 .iter()
                 .map(|name| (name.to_string(), Value::Bool(true)))
@@ -277,6 +326,31 @@ impl ServerInfo {
         } else {
             commit.to_string()
         });
+        self
+    }
+
+    pub fn with_password_configured(mut self, value: bool) -> Self {
+        self.password_configured = Some(value);
+        self
+    }
+
+    pub fn with_password_managed_by_env(mut self, value: bool) -> Self {
+        self.password_managed_by_env = Some(value);
+        self
+    }
+
+    pub fn with_local_credential_auth(mut self, value: bool) -> Self {
+        self.local_credential_auth = Some(value);
+        self
+    }
+
+    pub fn with_current_account(mut self, account: CurrentAccount) -> Self {
+        self.current_account = Some(account);
+        self
+    }
+
+    pub fn with_current_credential_id(mut self, id: Option<String>) -> Self {
+        self.current_credential_id = id;
         self
     }
 
@@ -362,5 +436,50 @@ mod tests {
             .with_commit("  ")
             .frame();
         assert_eq!(frame["message"]["payload"]["commit"], "unknown");
+    }
+
+    #[test]
+    fn access_fields_are_optional_and_credential_id_is_always_present() {
+        let payload = ServerInfo::new("srv", None, "0.1.0").frame();
+        let payload = &payload["message"]["payload"];
+        for field in [
+            "passwordConfigured",
+            "passwordManagedByEnv",
+            "localCredentialAuth",
+            "currentAccount",
+        ] {
+            assert!(payload.get(field).is_none(), "{field} must be omitted");
+        }
+        assert_eq!(payload.get("currentCredentialId"), Some(&Value::Null));
+        assert_eq!(payload["features"]["daemonAccounts"], true);
+        assert_eq!(payload["features"]["independentHostPassword"], true);
+    }
+
+    #[test]
+    fn access_fields_serialize_when_set() {
+        let frame = ServerInfo::new("srv", None, "0.1.0")
+            .with_password_configured(true)
+            .with_password_managed_by_env(false)
+            .with_local_credential_auth(true)
+            .with_current_account(CurrentAccount::new("owner", "Owner", None))
+            .with_current_credential_id(Some("cred_1".into()))
+            .frame();
+        let payload = &frame["message"]["payload"];
+        assert_eq!(payload["passwordConfigured"], true);
+        assert_eq!(payload["passwordManagedByEnv"], false);
+        assert_eq!(payload["localCredentialAuth"], true);
+        assert_eq!(
+            payload["currentAccount"],
+            serde_json::json!({"id": "owner", "label": "Owner", "avatarRevision": null})
+        );
+        assert_eq!(payload["currentCredentialId"], "cred_1");
+
+        let with_avatar = ServerInfo::new("srv", None, "0.1.0")
+            .with_current_account(CurrentAccount::new("acc_2", "Laptop", Some("rev_1".into())))
+            .frame();
+        assert_eq!(
+            with_avatar["message"]["payload"]["currentAccount"]["avatarRevision"],
+            "rev_1"
+        );
     }
 }
