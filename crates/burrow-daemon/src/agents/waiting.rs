@@ -60,7 +60,10 @@ fn count(daemon: &Daemon, agent_id: &str) {
     let background = (daemon.agents.live(agent_id))
         .map(|live| live.run().background)
         .filter(|count| *count > 0)
-        .map(|count| BackgroundWork { count });
+        .map(|count| BackgroundWork {
+            count,
+            ..BackgroundWork::default()
+        });
     let awaited = crate::mcp::finish::awaited(daemon, agent_id);
     let total = background.map_or(0, |work| work.count) + awaited as u64;
     let waiting_on = (total > 0).then_some(total);

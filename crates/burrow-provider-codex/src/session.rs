@@ -1386,6 +1386,16 @@ impl<L: Launcher> Session<L> {
                     self.emit(ProviderEvent::UsageUpdated { usage });
                 }
             }
+            "account/rateLimits/updated" => {
+                if let Some(observation) =
+                    crate::rate_limit::read_codex_rate_limit_usage(&params["rateLimits"])
+                {
+                    self.emit(ProviderEvent::UsageObserved {
+                        source_id: "codex".into(),
+                        observation,
+                    });
+                }
+            }
             "thread/compacted" => self.on_compacted(),
             "serverRequest/resolved" => {
                 let key = match &params["requestId"] {

@@ -37,6 +37,7 @@ pub const SESSION_EVENTS: &[&str] = &[
     "status.daemon_config_changed",
     "status.plugin_catalog_changed",
     "status.plugin_settings_changed",
+    burrow_protocol::usage::USAGE_REPORT_CHANGED_EVENT,
     "activity_log",
     "hub.execution.agent.update",
     "hub.execution.agent.stream",
@@ -449,7 +450,19 @@ fn route_one(
                 payload.insert("shouldNotify".into(), (chosen == connection).into());
             }
             payload.insert("subscriptionId".into(), id.into());
-            Some(session(kind, Value::Object(payload)))
+            // `status.*` event names subscribe to a `status` frame selected by
+            // `payload.status` (Paseo's `statusEventCategory`); usage report
+            // changes are the only one routed so far.
+            let message = if *kind == burrow_protocol::usage::USAGE_REPORT_CHANGED_EVENT {
+                payload.insert(
+                    "status".into(),
+                    burrow_protocol::usage::USAGE_REPORT_CHANGED_STATUS.into(),
+                );
+                "status"
+            } else {
+                *kind
+            };
+            Some(session(message, Value::Object(payload)))
         }
         (Subscription::WorkspaceSetup { workspace_id }, StoreEvent::Session { kind, payload })
             if *kind == "workspace_setup_progress" && payload["workspaceId"] == *workspace_id =>
@@ -496,5 +509,36 @@ fn object(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
         _ => Map::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn usage_report_changes_route_as_status_frames() {
+        let mut subs = Subscriptions::for_client(false);
+        let id = subs.open(Subscription::Events {
+            events: [burrow_protocol::usage::USAGE_REPORT_CHANGED_EVENT.to_string()]
+                .into_iter()
+                .collect(),
+        });
+        let event = StoreEvent::Session {
+            kind: burrow_protocol::usage::USAGE_REPORT_CHANGED_EVENT,
+            payload: json!({"report": {"id": "r"}}),
+        };
+        let frames = subs.route(&event, "g");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["message"]["type"], "status");
+        assert_eq!(
+            frames[0]["message"]["payload"]["subscriptionId"],
+            id.as_str()
+        );
+        assert_eq!(
+            frames[0]["message"]["payload"]["status"],
+            burrow_protocol::usage::USAGE_REPORT_CHANGED_STATUS
+        );
     }
 }

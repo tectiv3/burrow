@@ -17,19 +17,24 @@
 #![forbid(unsafe_code)]
 
 pub mod barrier;
+pub mod checkout_commits;
 pub mod codes;
+pub mod daemon_status;
 pub mod directory;
 pub mod envelope;
 pub mod hello;
 pub mod labels;
 pub mod notices;
+pub mod provider_subagents;
 pub mod queue;
 pub mod reply;
 pub mod routing;
 pub mod server_info;
+pub mod steer;
 pub mod synced;
 pub mod terminal;
 pub mod timeline;
+pub mod usage;
 
 /// The protocol version in `hello.protocolVersion` and `server_info`. The
 /// daemon refuses anything lower; there has never been a higher one.

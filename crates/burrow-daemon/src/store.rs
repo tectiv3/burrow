@@ -515,11 +515,14 @@ impl Store {
     fn save_agent(&self, snapshot: &AgentSnapshot) {
         if let Some(persist) = &self.persist {
             persist.agent(AgentRecord {
-                // A stop ends the background work, and the next start counts
-                // the rest again.
+                // Live-only tracking does not outlive the process: a stop
+                // ends background work and subagent counts, and waiting
+                // steers cannot be withdrawn once their session is gone.
                 snapshot: AgentSnapshot {
                     background_work: None,
                     waiting_on: None,
+                    waiting_steers: None,
+                    subagents: None,
                     ..snapshot.clone()
                 },
                 last_status: None,
@@ -653,6 +656,7 @@ impl Store {
             last_user_message_at,
             setup_status: workspace.setup_status.clone(),
             diff_stat: None,
+            worktree_stat: None,
             scripts: Vec::new(),
             git_runtime: workspace.git.as_ref().map(|git| {
                 serde_json::json!({
@@ -976,6 +980,8 @@ impl Store {
         agent.active_turn = None;
         agent.background_work = None;
         agent.waiting_on = None;
+        agent.waiting_steers = None;
+        agent.subagents = None;
         if agent.status == AgentStatus::Running || agent.status == AgentStatus::Initializing {
             agent.status = AgentStatus::Closed;
         }
@@ -1283,6 +1289,57 @@ mod tests {
         assert_eq!(payload["removedProjectId"], "p2");
         assert!(payload.get("seq").is_none());
         assert!(store.projects.is_empty());
+    }
+
+    fn tracked_agent(id: &str) -> AgentSnapshot {
+        use burrow_protocol::directory::{AgentSubagentCounts, BackgroundWork, WaitingSteer};
+        let mut agent = crate::seed::agent(id, "/tmp/x", None, id);
+        agent.background_work = Some(BackgroundWork {
+            count: 1,
+            ..BackgroundWork::default()
+        });
+        agent.waiting_on = Some(1);
+        agent.waiting_steers = Some(vec![WaitingSteer {
+            message_id: "m1".into(),
+            text: "steer".into(),
+            attachments: None,
+            sent_at: "2026-01-01T00:00:00Z".into(),
+        }]);
+        agent.subagents = Some(AgentSubagentCounts {
+            running: 1,
+            failed: 0,
+            total: 1,
+        });
+        agent
+    }
+
+    #[test]
+    fn archived_agents_drop_live_only_tracking() {
+        let mut store = Store::new();
+        store.upsert_agent(tracked_agent("a1"));
+        store.archive_agent("a1", "2026-01-01T00:00:00Z");
+        let archived = store.archived.get("a1").expect("archived");
+        assert!(archived.background_work.is_none());
+        assert!(archived.waiting_on.is_none());
+        assert!(archived.waiting_steers.is_none());
+        assert!(archived.subagents.is_none());
+    }
+
+    #[test]
+    fn saved_agents_drop_live_only_tracking() {
+        let home =
+            std::env::temp_dir().join(format!("burrow-store-save-{}", crate::ids::agent_id()));
+        let (persist, writer, loaded) = Persist::open(&home).unwrap();
+        let mut store = Store::open(persist, loaded);
+        store.upsert_agent(tracked_agent("a1"));
+        writer.close().unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("agents/a1.json")).unwrap())
+                .unwrap();
+        for key in ["backgroundWork", "waitingOn", "waitingSteers", "subagents"] {
+            assert!(saved.get(key).is_none(), "{key}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

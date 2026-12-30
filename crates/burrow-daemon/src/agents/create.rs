@@ -226,6 +226,7 @@ pub(crate) async fn create_then<R>(
         id: agent_id.clone(),
         provider: info.id.clone(),
         cwd: request.cwd.clone(),
+        working_checkout: None,
         workspace_id: None,
         model: request.model.clone(),
         features: Some(Vec::new()),
@@ -243,6 +244,7 @@ pub(crate) async fn create_then<R>(
             .or_else(|| info.default_mode_id.clone()),
         available_modes: modes(&info),
         pending_permissions: Vec::new(),
+        waiting_steers: None,
         persistence: None,
         runtime_info: Some(json!({
             "provider": info.id, "sessionId": null, "model": null,
@@ -258,6 +260,7 @@ pub(crate) async fn create_then<R>(
         archived_at: None,
         last_reply_preview: None,
         background_work: None,
+        subagents: None,
         waiting_on: None,
         cli: None,
         last_activity_at: Some(now),

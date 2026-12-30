@@ -192,6 +192,10 @@ pub struct Session<L: Launcher> {
     unnotified: HashSet<String>,
     /// Whether the daemon was last told a task will wake the CLI.
     wakes: bool,
+    /// An error code named by a frame before a failing `result`, scoped to
+    /// the turn it belongs to (Claude's `rate_limit_event` rejected, an
+    /// assistant error).
+    pending_error: Option<(String, String)>,
 }
 
 /// Where a message is in the CLI's queue. A turn's prompt the CLI has
@@ -248,6 +252,7 @@ impl<L: Launcher> Session<L> {
             background: 0,
             unnotified: HashSet::new(),
             wakes: false,
+            pending_error: None,
         }
     }
 
@@ -725,6 +730,7 @@ impl<L: Launcher> Session<L> {
                     self.emit(ProviderEvent::PermissionCanceled { id });
                 }
             }
+            "rate_limit_event" => self.on_rate_limit_event(&message),
             _ => debug!(kind, "ignored claude message"),
         }
     }
@@ -911,7 +917,30 @@ impl<L: Launcher> Session<L> {
         }
     }
 
+    fn on_rate_limit_event(&mut self, message: &Value) {
+        let info = &message["rate_limit_info"];
+        if let Some(windows) = crate::rate_limit::read_claude_rate_limit_usage(info)
+            && !windows.is_empty()
+        {
+            self.emit(ProviderEvent::UsageObserved {
+                source_id: "claude".into(),
+                observation: json!({"windows": windows}),
+            });
+        }
+        if info["status"] == "rejected"
+            && let Some(turn) = self.turn_id()
+        {
+            self.pending_error = Some((turn, "rate_limit".into()));
+        }
+    }
+
     fn on_assistant(&mut self, message: &Value) {
+        self.pending_error = self.turn_id().and_then(|turn| {
+            message["error"]
+                .as_str()
+                .filter(|error| !error.is_empty())
+                .map(|error| (turn, error.to_string()))
+        });
         if message["error"] == "authentication_failed" {
             self.signed_out = true;
         }
@@ -956,6 +985,7 @@ impl<L: Launcher> Session<L> {
     }
 
     fn on_user(&mut self, message: &Value) {
+        self.pending_error = None;
         let content = &message["message"]["content"];
         for block in content.as_array().into_iter().flatten() {
             if block["type"] != "tool_result" {
@@ -1047,6 +1077,9 @@ impl<L: Launcher> Session<L> {
             self.restart_needed = true;
         }
         self.cancel_tools("canceled");
+        let pending_code = self.pending_error.take().and_then(|(pending_turn, code)| {
+            (Some(&pending_turn) == turn.as_ref()).then_some(code)
+        });
         self.turn = None;
         self.streamed.clear();
         let signed_out_reply = std::mem::take(&mut self.signed_out);
@@ -1091,10 +1124,13 @@ impl<L: Launcher> Session<L> {
             self.emit(ProviderEvent::TurnFailed {
                 turn,
                 error,
-                // A result flagged `is_error` still says `success`: no code.
-                code: (message["subtype"].as_str())
-                    .filter(|subtype| *subtype != "success")
-                    .map(str::to_string),
+                // An error frame before the result names the code; otherwise a
+                // result flagged `is_error` still says `success`: no code.
+                code: pending_code.or_else(|| {
+                    (message["subtype"].as_str())
+                        .filter(|subtype| *subtype != "success")
+                        .map(str::to_string)
+                }),
                 diagnostic: None,
             });
         }

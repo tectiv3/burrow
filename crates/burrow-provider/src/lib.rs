@@ -262,6 +262,12 @@ pub enum ProviderEvent {
     /// `usage_updated`). Codex sends it, and ACP agents for `usage_update`;
     /// other providers need not.
     UsageUpdated { usage: Value },
+    /// A live rate-limit observation (`{windows, balances?, planLabel?}` in the
+    /// canonical usage vocabulary), merged into cached reports without a fetch.
+    UsageObserved {
+        source_id: String,
+        observation: Value,
+    },
     /// The provider's own `AgentRuntimeInfo` (`provider`, `sessionId`,
     /// `model`, `thinkingOptionId`, `modeId`, `extra`), replacing what the
     /// daemon derived. A `thinkingOptionId` in it becomes the agent's

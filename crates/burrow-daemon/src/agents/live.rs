@@ -344,6 +344,7 @@ async fn drive(
         let aside = matches!(
             event,
             ProviderEvent::UsageUpdated { .. }
+                | ProviderEvent::UsageObserved { .. }
                 | ProviderEvent::RuntimeInfo { .. }
                 | ProviderEvent::BackgroundWork { .. }
                 | ProviderEvent::ModeChanged { .. }
@@ -743,6 +744,12 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
             update(daemon, agent_id, |agent| {
                 agent.last_usage = Some(usage);
             });
+        }
+        ProviderEvent::UsageObserved {
+            source_id,
+            observation,
+        } => {
+            crate::usage::observe(daemon, agent_id, &source_id, &observation);
         }
         ProviderEvent::TurnCompleted { turn, usage } => {
             finish_turn(daemon, agent_id, live, turn, TurnEnd::Completed(usage));

@@ -191,6 +191,15 @@ pub fn handle(
             crate::checkout_diff::handle(daemon, subs, shape, late, other, &message)
                 .ok_or(Failure::Schema)
         }
+        other if crate::provider_subagents::KINDS.contains(&other) => {
+            crate::provider_subagents::handle(daemon, other, &message, late).ok_or(Failure::Schema)
+        }
+        other if crate::checkout_commits::KINDS.contains(&other) => {
+            crate::checkout_commits::handle(daemon, other, &message, late).ok_or(Failure::Schema)
+        }
+        other if crate::usage::KINDS.contains(&other) => {
+            crate::usage::handle(daemon, other, &message, late).ok_or(Failure::Schema)
+        }
         other if crate::terminals::KINDS.contains(&other) => {
             crate::terminals::handle(daemon, subs, shape, late, other, &message)
                 .ok_or(Failure::Schema)

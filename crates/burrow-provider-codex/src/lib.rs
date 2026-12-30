@@ -16,6 +16,7 @@ pub mod blocking;
 pub mod catalog;
 pub mod history;
 pub mod process;
+pub mod rate_limit;
 pub mod session;
 pub mod tools;
 

@@ -245,6 +245,7 @@ fn imported(
         id: ids::agent_id(),
         provider: info.id.clone(),
         cwd: cwd.to_string(),
+        working_checkout: None,
         workspace_id: Some(workspace_id),
         model: None,
         features: Some(Vec::new()),
@@ -259,6 +260,7 @@ fn imported(
         current_mode_id: mode.clone(),
         available_modes: modes(info),
         pending_permissions: Vec::new(),
+        waiting_steers: None,
         persistence: Some(json!({
             "provider": info.id, "sessionId": request.handle, "nativeHandle": request.handle,
         })),
@@ -276,6 +278,7 @@ fn imported(
         // Filled from the timeline when Burrow next starts.
         last_reply_preview: None,
         background_work: None,
+        subagents: None,
         waiting_on: None,
         cli: None,
         last_activity_at: None,

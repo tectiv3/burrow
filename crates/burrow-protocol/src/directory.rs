@@ -18,6 +18,10 @@ pub struct AgentSnapshot {
     pub id: String,
     pub provider: String,
     pub cwd: String,
+    /// A linked worktree the agent's latest edits, writes or shell calls
+    /// worked in, while `cwd` stays the checkout it was created in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_checkout: Option<AgentWorkingCheckout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     pub model: Option<String>,
@@ -39,6 +43,10 @@ pub struct AgentSnapshot {
     pub current_mode_id: Option<String>,
     pub available_modes: Vec<AgentMode>,
     pub pending_permissions: Vec<Value>,
+    /// Tracked steers the provider accepted but has not read yet, oldest
+    /// first. Absent when none wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_steers: Option<Vec<WaitingSteer>>,
     pub persistence: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_info: Option<Value>,
@@ -76,6 +84,10 @@ pub struct AgentSnapshot {
     /// What its CLI still runs between turns. Absent with nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_work: Option<BackgroundWork>,
+    /// Provider subagents and managed children under this agent. Absent when
+    /// the daemon did not compute them, which is not the same as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<AgentSubagentCounts>,
     /// What it started and still waits to hear from: its background work and
     /// the agents whose finish it is to be told (Paseo 0.21). Absent from a
     /// daemon that does not count it.
@@ -88,6 +100,80 @@ pub struct AgentSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundWork {
     pub count: u64,
+    /// Defaults to `count` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_count: Option<u64>,
+    /// How many items are active heartbeats; they never count as running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_count: Option<u64>,
+}
+
+/// `AgentSubagentCountsSchema`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSubagentCounts {
+    pub running: u64,
+    pub failed: u64,
+    pub total: u64,
+}
+
+/// `AgentWorkingCheckoutSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentWorkingCheckout {
+    pub path: String,
+    /// Null when HEAD is detached.
+    pub branch: Option<String>,
+}
+
+/// `WaitingSteerPayloadSchema`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingSteer {
+    pub message_id: String,
+    pub text: String,
+    /// As sent, for resending unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<BTreeMap<String, Value>>>,
+    pub sent_at: String,
+}
+
+/// `AgentListItemPayloadSchema`: the slim legacy agent row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListItem {
+    pub id: String,
+    pub short_id: String,
+    pub title: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_option_id: Option<String>,
+    #[serde(default)]
+    pub effective_thinking_option_id: Option<String>,
+    pub status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_work: Option<BackgroundWork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<AgentSubagentCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<u64>,
+    pub cwd: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_user_message_at: Option<String>,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_attention: Option<bool>,
+    #[serde(default)]
+    pub attention_reason: Option<AttentionReason>,
+    #[serde(default)]
+    pub attention_timestamp: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_unavailable: Option<bool>,
 }
 
 impl AgentSnapshot {
@@ -313,6 +399,14 @@ pub struct ProjectDescriptor {
     pub sync_seq: Option<u64>,
 }
 
+/// A workspace's uncommitted shortstat against HEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeStat {
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 /// `WorkspaceDescriptorPayloadSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,6 +452,11 @@ pub struct WorkspaceDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_status: Option<String>,
     pub diff_stat: Option<Value>,
+    /// Uncommitted work against HEAD (`git diff --shortstat HEAD` plus
+    /// untracked additions). Object = known, including 0/0; absent/null =
+    /// unknown or non-git, and the client falls back to `diffStat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_stat: Option<WorktreeStat>,
     pub scripts: Vec<Value>,
     pub git_runtime: Option<Value>,
     pub github_runtime: Option<Value>,
@@ -760,5 +859,180 @@ mod tests {
         assert_eq!(StateBucket::parse("something_new"), StateBucket::Done);
         assert!(StateBucket::NeedsInput < StateBucket::Failed);
         assert!(StateBucket::Attention < StateBucket::Done);
+    }
+}
+
+#[cfg(test)]
+mod fork_fields_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn minimal_agent() -> AgentSnapshot {
+        AgentSnapshot {
+            id: "a1".into(),
+            provider: "echo".into(),
+            cwd: "/tmp/x".into(),
+            working_checkout: None,
+            workspace_id: None,
+            model: None,
+            features: None,
+            thinking_option_id: None,
+            effective_thinking_option_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            last_user_message_at: None,
+            status: AgentStatus::Idle,
+            active_turn: None,
+            capabilities: AgentCapabilities::default(),
+            current_mode_id: None,
+            available_modes: Vec::new(),
+            pending_permissions: Vec::new(),
+            waiting_steers: None,
+            persistence: None,
+            runtime_info: None,
+            last_usage: None,
+            last_error: None,
+            title: None,
+            labels: BTreeMap::new(),
+            requires_attention: false,
+            attention_reason: None,
+            attention_timestamp: None,
+            archived_at: None,
+            last_reply_preview: None,
+            background_work: None,
+            subagents: None,
+            waiting_on: None,
+            cli: None,
+            last_activity_at: None,
+        }
+    }
+
+    #[test]
+    fn agent_snapshot_optional_fields_are_omitted_when_absent_and_round_trip() {
+        let mut agent = minimal_agent();
+        agent.working_checkout = Some(AgentWorkingCheckout {
+            path: "/work/tree".into(),
+            branch: None,
+        });
+        agent.subagents = Some(AgentSubagentCounts {
+            running: 1,
+            failed: 0,
+            total: 2,
+        });
+        agent.waiting_steers = Some(vec![WaitingSteer {
+            message_id: "m1".into(),
+            text: "steer".into(),
+            attachments: Some(vec![BTreeMap::from([(
+                "type".to_string(),
+                json!("uploaded_file"),
+            )])]),
+            sent_at: "2026-01-01T00:00:00Z".into(),
+        }]);
+        let wire = serde_json::to_value(&agent).unwrap();
+        assert_eq!(
+            wire["workingCheckout"],
+            json!({"path": "/work/tree", "branch": null})
+        );
+        assert_eq!(
+            wire["subagents"],
+            json!({"running": 1, "failed": 0, "total": 2})
+        );
+        assert_eq!(
+            wire["waitingSteers"],
+            json!([{"messageId": "m1", "text": "steer",
+                    "attachments": [{"type": "uploaded_file"}],
+                    "sentAt": "2026-01-01T00:00:00Z"}])
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentSnapshot>(wire).unwrap(),
+            agent
+        );
+
+        let bare = minimal_agent();
+        let wire = serde_json::to_value(&bare).unwrap();
+        for key in ["workingCheckout", "subagents", "waitingSteers"] {
+            assert!(!wire.as_object().unwrap().contains_key(key), "{key}");
+        }
+        // Subagents require all three counters when present.
+        let bad = json!({"subagents": {"running": 1, "failed": 0}});
+        let mut broken = serde_json::to_value(&bare).unwrap();
+        broken["subagents"] = bad["subagents"].clone();
+        assert!(serde_json::from_value::<AgentSnapshot>(broken).is_err());
+    }
+
+    #[test]
+    fn agent_list_item_and_background_work_match_the_fork_schema() {
+        let item: AgentListItem = serde_json::from_value(json!({
+            "id": "a1", "shortId": "a1-short", "title": null, "provider": "claude",
+            "model": null, "status": "idle", "backgroundWork": {"count": 2},
+            "subagents": {"running": 0, "failed": 0, "total": 0},
+            "waitingOn": 2, "cwd": "/tmp/x", "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:01Z", "lastUserMessageAt": null,
+            "archivedAt": null, "requiresAttention": false,
+            "attentionReason": null, "attentionTimestamp": null, "labels": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            item.subagents,
+            Some(AgentSubagentCounts {
+                running: 0,
+                failed: 0,
+                total: 0
+            })
+        );
+        assert_eq!(item.background_work.as_ref().unwrap().count, 2);
+        assert_eq!(item.labels, BTreeMap::new());
+        let wire = serde_json::to_value(&item).unwrap();
+        assert!(wire["title"].is_null());
+        assert!(wire["model"].is_null());
+        assert!(wire["lastUserMessageAt"].is_null());
+        assert!(wire["archivedAt"].is_null());
+        assert_eq!(
+            wire["subagents"],
+            json!({"running": 0, "failed": 0, "total": 0})
+        );
+        assert!(
+            !wire
+                .as_object()
+                .unwrap()
+                .contains_key("providerUnavailable")
+        );
+        assert_eq!(serde_json::from_value::<AgentListItem>(wire).unwrap(), item);
+
+        let work: BackgroundWork = serde_json::from_value(json!({
+            "count": 2, "runningCount": 1, "heartbeatCount": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&work).unwrap(),
+            json!({"count": 2, "runningCount": 1, "heartbeatCount": 1})
+        );
+    }
+
+    #[test]
+    fn workspace_worktree_stat_contract() {
+        let stat = WorktreeStat {
+            additions: 0,
+            deletions: 0,
+        };
+        let wire = serde_json::to_value(&stat).unwrap();
+        assert_eq!(wire, json!({"additions": 0, "deletions": 0}));
+        let stat: WorktreeStat = serde_json::from_value(wire).unwrap();
+        assert_eq!(stat.additions, 0);
+        let null: Option<WorktreeStat> = serde_json::from_value(json!(null)).unwrap();
+        assert_eq!(null, None);
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Holder {
+            #[serde(default)]
+            worktree_stat: Option<WorktreeStat>,
+        }
+        let absent: Holder = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(absent.worktree_stat, None);
+        let present: Holder = serde_json::from_value(json!({
+            "worktreeStat": {"additions": 0, "deletions": 0},
+        }))
+        .unwrap();
+        assert_eq!(present.worktree_stat, Some(stat));
     }
 }
