@@ -72,7 +72,10 @@
             ]
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.clang;
             buildInputs =
-              [ pkgs.aws-lc ]
+              [
+                pkgs.aws-lc
+                pkgs.sqlite
+              ]
               ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.apple-sdk;
 
             # Workspace tests spawn built binaries, git, and the fake-ssh
