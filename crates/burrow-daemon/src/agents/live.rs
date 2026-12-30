@@ -230,6 +230,7 @@ pub(super) fn run_session(
     events: mpsc::UnboundedReceiver<ProviderEvent>,
 ) {
     let info = live.info.clone();
+    daemon.apply(|store| (store.mark_live(agent_id), Vec::new()));
     // Published before the event loop runs. A turn the CLI starts while
     // this returns would otherwise be overwritten with idle.
     update(daemon, agent_id, |agent| {
@@ -398,6 +399,7 @@ pub(super) fn session_exited(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Li
             generation = live.generation,
             "the agent's CLI session ended"
         );
+        daemon.apply(|store| (store.mark_not_live(agent_id), Vec::new()));
         finish_turn(daemon, agent_id, live, None, TurnEnd::Closed);
         deny_pending(daemon, agent_id, live);
         update(daemon, agent_id, |agent| {
@@ -741,6 +743,9 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
                 }
                 agent.runtime_info = Some(info);
             });
+        }
+        ProviderEvent::Subagent { event } => {
+            crate::subagents::apply_provider_event(daemon, agent_id, event);
         }
         ProviderEvent::UsageUpdated { usage } => {
             update(daemon, agent_id, |agent| {

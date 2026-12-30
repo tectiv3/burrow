@@ -214,11 +214,13 @@ impl Subscriptions {
     /// The frames `event` produces on this socket.
     pub fn route(&mut self, event: &StoreEvent, generation: &str) -> Vec<Value> {
         let mut frames = Vec::new();
-        if let StoreEvent::Timeline { row, .. } = event
-            && row.item["type"] == "provider_switch"
-            && !self.provider_switches
-        {
-            return frames;
+        if let StoreEvent::Timeline { row, .. } = event {
+            if crate::subagents::is_legacy_turn_speed(&row.item) {
+                return frames;
+            }
+            if row.item["type"] == "provider_switch" && !self.provider_switches {
+                return frames;
+            }
         }
         for (id, subscription) in &mut self.by_id {
             let compact = self.compact_provider_snapshots;

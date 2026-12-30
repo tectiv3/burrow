@@ -139,40 +139,41 @@ pub mod feature {
     /// The latest archives as synced collections, which Paseo 0.21.3's app
     /// holds so its archive opens at once.
     pub const ARCHIVE_HEADS: &str = "archiveHeads";
+    /// Provider subagents: `agent.provider_subagents.list.request`.
+    pub const PROVIDER_SUBAGENTS: &str = "providerSubagents";
+    /// Rows carry `parentSubagentId` for nested subagents.
+    pub const PROVIDER_SUBAGENT_NESTING: &str = "providerSubagentNesting";
+    /// `agent.provider_subagents.clear.request`: clears terminal rows.
+    pub const PROVIDER_SUBAGENT_CLEAR: &str = "providerSubagentClear";
+    /// `agent.provider_subagents.archive.request` and `archivedAt` on rows.
+    pub const PROVIDER_SUBAGENT_ARCHIVE: &str = "providerSubagentArchive";
+    /// `agent.provider_subagents.timeline.get.request` serves projected rows.
+    pub const PROJECTED_SUBAGENT_TIMELINE: &str = "projectedSubagentTimeline";
     /// `workspace.recovery.inspect.request` and `.restore.request`: an
     /// archived workspace opened in Paseo's app says what unarchiving it
     /// takes, and does it.
     pub const WORKSPACE_RECOVERY: &str = "workspaceRecovery";
 
-    // Fork-delta features. Each is advertised only when its port unit has
-    // landed its handler; see [`PORT_GATES`].
-    pub const PROVIDER_SUBAGENTS: &str = "providerSubagents";
-    pub const PROVIDER_SUBAGENT_NESTING: &str = "providerSubagentNesting";
-    pub const PROVIDER_SUBAGENT_CLEAR: &str = "providerSubagentClear";
-    pub const PROVIDER_SUBAGENT_ARCHIVE: &str = "providerSubagentArchive";
+    /// `agent.provider_subagents.control.request`.
     pub const PROVIDER_SUBAGENT_CONTROL: &str = "providerSubagentControl";
-    pub const PROJECTED_SUBAGENT_TIMELINE: &str = "projectedSubagentTimeline";
+    /// `agent.steer.withdraw.request` and `waitingSteers`.
     pub const STEER_TRACKING: &str = "steerTracking";
+    /// `checkout.commits.graph.request` (Paseo 0.21.6's commit explorer).
     pub const COMMIT_GRAPH: &str = "commitGraph";
+    /// `daemon.get_status.response.sandbox` (Paseo 0.15.3 host settings).
     pub const SANDBOX_STATUS: &str = "sandboxStatus";
+    /// Host-level usage reports from the built-in sources.
     pub const USAGE_SOURCES: &str = "usageSources";
+    /// Legacy `provider.usage.list.request`, over the same registry.
     pub const PROVIDER_USAGE_LIST: &str = "providerUsageList";
+    /// `status.usage_report_changed` live observations.
     pub const USAGE_REPORT_UPDATES: &str = "usageReportUpdates";
+
 }
 
 /// The fork-delta feature flags each port unit owns and advertises once its
 /// handler is implemented. None of these is in [`P0_FEATURES`] yet.
 pub const PORT_GATES: &[(&str, &[&str])] = &[
-    (
-        "unit 4a",
-        &[
-            feature::PROVIDER_SUBAGENTS,
-            feature::PROVIDER_SUBAGENT_NESTING,
-            feature::PROVIDER_SUBAGENT_CLEAR,
-            feature::PROVIDER_SUBAGENT_ARCHIVE,
-            feature::PROJECTED_SUBAGENT_TIMELINE,
-        ],
-    ),
     ("unit 4b", &[feature::PROVIDER_SUBAGENT_CONTROL]),
     ("unit 5", &[feature::STEER_TRACKING]),
 ];
@@ -230,6 +231,11 @@ pub const P0_FEATURES: &[&str] = &[
     feature::USAGE_REPORT_UPDATES,
     feature::SANDBOX_STATUS,
     feature::COMMIT_GRAPH,
+    feature::PROVIDER_SUBAGENTS,
+    feature::PROVIDER_SUBAGENT_NESTING,
+    feature::PROVIDER_SUBAGENT_CLEAR,
+    feature::PROVIDER_SUBAGENT_ARCHIVE,
+    feature::PROJECTED_SUBAGENT_TIMELINE,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -330,6 +336,16 @@ mod tests {
         for usage in ["usageSources", "providerUsageList", "usageReportUpdates", "sandboxStatus"] {
             assert_eq!(payload["features"][usage], true, "{usage}");
         }
+        for flag in [
+            "providerSubagents",
+            "providerSubagentNesting",
+            "providerSubagentClear",
+            "providerSubagentArchive",
+            "projectedSubagentTimeline",
+        ] {
+            assert_eq!(payload["features"][flag], true, "{flag}");
+        }
+        assert!(payload["features"].get("providerSubagentControl").is_none());
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
         assert!(payload.as_object().unwrap().get("commit").is_none());
         for flag in PORT_GATES.iter().flat_map(|(_, flags)| flags.iter()) {
@@ -355,16 +371,6 @@ mod tests {
     #[test]
     fn port_gates_map_every_new_flag_to_exactly_one_unit() {
         let expected: &[(&str, &[&str])] = &[
-            (
-                "unit 4a",
-                &[
-                    "providerSubagents",
-                    "providerSubagentNesting",
-                    "providerSubagentClear",
-                    "providerSubagentArchive",
-                    "projectedSubagentTimeline",
-                ],
-            ),
             ("unit 4b", &["providerSubagentControl"]),
             ("unit 5", &["steerTracking"]),
         ];
@@ -375,7 +381,7 @@ mod tests {
             .collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 7);
+        assert_eq!(seen.len(), 2);
         for flag in ["usageSources", "providerUsageList", "usageReportUpdates"] {
             assert!(P0_FEATURES.contains(&flag), "{flag} must be advertised");
             assert!(!seen.contains(&flag), "{flag} must leave PORT_GATES");

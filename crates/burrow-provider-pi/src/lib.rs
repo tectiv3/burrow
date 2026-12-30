@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod history;
 pub mod process;
 pub mod session;
+pub mod subagents;
 pub mod tools;
 
 use std::path::{Path, PathBuf};

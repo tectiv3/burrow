@@ -201,6 +201,66 @@ pub enum Command {
     Shutdown,
 }
 
+/// A provider subagent's lifecycle status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl SubagentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        self != Self::Running
+    }
+}
+
+/// A sticky provider-subagent field: `None` leaves the stored value, `Some(None)`
+/// clears it, `Some(Some(value))` sets it.
+pub type Sticky<T> = Option<Option<T>>;
+
+/// One provider subagent upsert. Omitted fields preserve the stored row;
+/// explicit `None` clears it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubagentUpsert {
+    pub id: String,
+    pub provider: String,
+    pub title: Sticky<String>,
+    pub description: Sticky<String>,
+    pub status: Option<SubagentStatus>,
+    pub tool_call_id: Sticky<String>,
+    pub cwd: Sticky<String>,
+    pub subtitle: Sticky<String>,
+    pub parent_subagent_id: Sticky<String>,
+    pub control_id: Sticky<String>,
+    pub capabilities: Sticky<Vec<String>>,
+    pub timestamp: Option<String>,
+}
+
+/// Provider-subagent traffic inside a provider session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubagentEvent {
+    Upsert(SubagentUpsert),
+    Timeline {
+        id: String,
+        item: serde_json::Value,
+        timestamp: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     /// The provider bound its own session id (resumable later).
@@ -269,6 +329,9 @@ pub enum ProviderEvent {
         source_id: String,
         observation: Value,
     },
+
+    /// A provider subagent's descriptor or timeline changed.
+    Subagent { event: SubagentEvent },
     /// The provider's own `AgentRuntimeInfo` (`provider`, `sessionId`,
     /// `model`, `thinkingOptionId`, `modeId`, `extra`), replacing what the
     /// daemon derived. A `thinkingOptionId` in it becomes the agent's

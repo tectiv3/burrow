@@ -31,6 +31,7 @@ pub mod reply;
 pub mod routing;
 pub mod server_info;
 pub mod steer;
+pub mod subagents;
 pub mod synced;
 pub mod terminal;
 pub mod timeline;

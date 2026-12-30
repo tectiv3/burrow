@@ -152,26 +152,6 @@ async fn new_request_kinds_are_unknown_schema_until_their_units_land() {
     let (mut ws, _) = connect(&running).await;
     let requests = [
         (
-            "list",
-            json!({"type": "agent.provider_subagents.list.request",
-                   "parentAgentId": "p1"}),
-        ),
-        (
-            "archive",
-            json!({"type": "agent.provider_subagents.archive.request",
-                   "parentAgentId": "p1"}),
-        ),
-        (
-            "clear",
-            json!({"type": "agent.provider_subagents.clear.request",
-                   "parentAgentId": "p1"}),
-        ),
-        (
-            "timeline",
-            json!({"type": "agent.provider_subagents.timeline.get.request",
-                   "parentAgentId": "p1", "subagentId": "c1"}),
-        ),
-        (
             "control",
             json!({"type": "agent.provider_subagents.control.request",
                    "parentAgentId": "p1", "subagentId": "c1", "action": "stop"}),
