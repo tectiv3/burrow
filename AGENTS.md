@@ -96,6 +96,16 @@ unchanged for compatibility with existing clients and persisted state. Likewise,
 `PASEO_*` environment variables and Paseo client compatibility references remain
 where the protocol or client expects them.
 
+## Scope and clients
+
+Burrow is used only by the user's own stack: `../paseo-native` and the official Paseo
+iOS client. There is no requirement to share the work, support other users, or stay
+upstreamable; optimize for this stack and never trade capability or simplicity for
+upstreamability or third-party compatibility. Where the two clients differ, prefer
+`../paseo-native` capabilities and accept feature loss on official iOS, but keep
+official-client protocol compatibility (omit unimplemented `server_info.features` flags
+so it degrades).
+
 ## Comments
 
 Write code that explains itself. Where it can't, add a comment saying
