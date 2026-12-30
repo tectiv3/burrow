@@ -76,6 +76,13 @@ pub(crate) async fn make_worktree_workspace(
     });
     let cut = blocking(move || cut_worktree(&cut_spec, &base_root, &spoken_for)).await?;
     let (created, repo_root, workspace_cwd, facts) = cut;
+    let stat_dir = PathBuf::from(&workspace_cwd);
+    let worktree_stat = blocking(move || git::worktree_stat(&stat_dir)).await;
+    if let Some(stat) = worktree_stat {
+        daemon
+            .worktree_stats
+            .remember(Path::new(&workspace_cwd), stat);
+    }
     let rollback = |error: WorktreeError| {
         let (repo, path, base) = (
             PathBuf::from(&repo_root),
@@ -142,6 +149,7 @@ pub(crate) async fn make_worktree_workspace(
         let new = NewWorkspace {
             cwd: workspace_cwd.clone(),
             git: Some(facts),
+            worktree_stat,
             background,
             title,
             project_id: Some(project_id),

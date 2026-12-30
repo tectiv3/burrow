@@ -248,6 +248,9 @@ pub struct Daemon {
     pub diffs: crate::checkout_diff::Diffs,
     /// Usage reports: an in-memory TTL cache of the three built-in sources.
     pub usage: crate::usage::Registry,
+    /// Last known uncommitted-work stats per checkout, separate from any
+    /// base-branch diff stat.
+    pub worktree_stats: crate::worktree_stat::WorktreeStats,
     /// One lock per checkout being archived or unarchived, by its folder.
     checkout_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Set by `restart_server_request`: the program stops as on SIGTERM,
@@ -326,6 +329,7 @@ impl Daemon {
             terminals: crate::terminals::Terminals::default(),
             diffs: crate::checkout_diff::Diffs::default(),
             usage: crate::usage::Registry::new(),
+            worktree_stats: crate::worktree_stat::WorktreeStats::default(),
             checkout_locks: Mutex::default(),
             restart: tokio::sync::Notify::new(),
             local_credential: crate::auth::new_credential(),

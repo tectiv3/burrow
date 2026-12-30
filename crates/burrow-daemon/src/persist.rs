@@ -4,6 +4,7 @@
 //! <home>/server-id                 daemon identity
 //! <home>/projects.json             project records
 //! <home>/workspaces.json           workspace records, with their label assignments
+//! <home>/workspace-stats/<id>.json the latest worktree stat per workspace
 //! <home>/workspace-labels.json     the label catalog, `[{name, color}]` as in Paseo
 //! <home>/agents/<agentId>.json     one agent record each (active and archived)
 //! <home>/timelines/<agentId>.jsonl a header line with the epoch, then one row per line
@@ -37,7 +38,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use burrow_protocol::directory::AgentSnapshot;
+use burrow_protocol::directory::{AgentSnapshot, WorktreeStat};
 use burrow_protocol::labels::LabelDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +78,7 @@ struct TimelineHeader {
 }
 
 const QUEUE_FORMAT: u32 = 1;
+const WORKSPACE_STAT_FORMAT: u32 = 1;
 
 /// One message waiting in an agent's inbox, as saved: Paseo 0.19.1's
 /// `PersistedQueuedMessage` (`agent-messages/store.ts:10-28`), with
@@ -182,9 +184,21 @@ struct QueueFile {
     messages: Vec<QueuedMessage>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceStatFile {
+    format: u32,
+    workspace_id: String,
+    stat: Option<WorktreeStat>,
+}
+
 enum Op {
     Projects(Vec<ProjectRecord>),
     Workspaces(Vec<WorkspaceRecord>),
+    WorkspaceStat {
+        workspace_id: String,
+        stat: Option<WorktreeStat>,
+    },
     Labels(Vec<LabelDefinition>),
     Agent(Box<AgentRecord>),
     Rows {
@@ -285,7 +299,7 @@ pub struct Loaded {
 
 impl Persist {
     pub fn open(home: &Path) -> io::Result<(Persist, Writer, Loaded)> {
-        for folder in ["agents", "timelines", "queues"] {
+        for folder in ["agents", "timelines", "queues", "workspace-stats"] {
             burrow_provider::owner_only::folder(&home.join(folder))?;
         }
         let loaded = load(home)?;
@@ -324,6 +338,13 @@ impl Persist {
 
     pub fn workspaces(&self, workspaces: Vec<WorkspaceRecord>) {
         self.send(Op::Workspaces(workspaces));
+    }
+
+    pub fn workspace_stat(&self, workspace_id: &str, stat: Option<WorktreeStat>) {
+        self.send(Op::WorkspaceStat {
+            workspace_id: workspace_id.into(),
+            stat,
+        });
     }
 
     pub fn labels(&self, labels: Vec<LabelDefinition>) {
@@ -454,6 +475,11 @@ fn agent_path(home: &Path, agent_id: &str) -> PathBuf {
 fn queue_path(home: &Path, agent_id: &str) -> PathBuf {
     home.join("queues")
         .join(format!("{}.json", file_safe(agent_id)))
+}
+
+fn workspace_stat_path(home: &Path, workspace_id: &str) -> PathBuf {
+    home.join("workspace-stats")
+        .join(format!("{}.json", file_safe(workspace_id)))
 }
 
 /// For tests: the ids of the agent's queue as its file has it now.
@@ -648,7 +674,9 @@ pub fn read(home: &Path) -> io::Result<Loaded> {
 
 fn load(home: &Path) -> io::Result<Loaded> {
     let projects = read_json(&home.join("projects.json"))?.unwrap_or_default();
-    let workspaces = read_json(&home.join("workspaces.json"))?.unwrap_or_default();
+    let mut workspaces: Vec<WorkspaceRecord> =
+        read_json(&home.join("workspaces.json"))?.unwrap_or_default();
+    apply_workspace_stats(home, &mut workspaces)?;
     let labels = read_labels(&home.join(LABELS_FILE))?;
     let queues = load_queues(home)?;
     let mut agents = Vec::new();
@@ -687,6 +715,44 @@ fn load(home: &Path) -> io::Result<Loaded> {
         agents,
         queues,
     })
+}
+
+/// Applies the latest worktree stat records saved separately from
+/// `workspaces.json`, so a periodic stat refresh never rewrites the workspace
+/// list. A damaged or unknown-format record is ignored, keeping the value in
+/// `workspaces.json`.
+fn apply_workspace_stats(home: &Path, workspaces: &mut [WorkspaceRecord]) -> io::Result<()> {
+    let entries = match fs::read_dir(home.join("workspace-stats")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut stats: BTreeMap<String, Option<WorktreeStat>> = BTreeMap::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        match read_json::<WorkspaceStatFile>(&path) {
+            Ok(Some(file)) if file.format == WORKSPACE_STAT_FORMAT => {
+                stats.insert(file.workspace_id, file.stat);
+            }
+            Ok(Some(file)) => warn!(
+                path = %path.display(), format = file.format,
+                "ignoring a workspace stat file of a format this Burrow does not read"
+            ),
+            Ok(None) => {}
+            Err(err) => {
+                warn!(path = %path.display(), %err, "ignoring a damaged workspace stat file")
+            }
+        }
+    }
+    for workspace in workspaces {
+        if let Some(stat) = stats.get(&workspace.workspace_id) {
+            workspace.worktree_stat = *stat;
+        }
+    }
+    Ok(())
 }
 
 /// Every saved queue. A file that cannot be read whole (torn by a crash
@@ -840,6 +906,21 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                 write_json(&mut unsaved, home.join("workspaces.json"), &workspaces),
                 true,
             ),
+            Op::WorkspaceStat { workspace_id, stat } => {
+                let file = WorkspaceStatFile {
+                    format: WORKSPACE_STAT_FORMAT,
+                    workspace_id: workspace_id.clone(),
+                    stat,
+                };
+                (
+                    write_json(
+                        &mut unsaved,
+                        workspace_stat_path(&home, &workspace_id),
+                        &file,
+                    ),
+                    true,
+                )
+            }
             Op::Labels(labels) => (
                 write_json(&mut unsaved, home.join(LABELS_FILE), &labels),
                 true,

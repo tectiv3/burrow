@@ -597,6 +597,7 @@ fn import(store: &mut Store, paseo: Paseo, options: &Options, report: &mut Repor
             pinned_at: workspace.pinned_at.clone(),
             labels: workspace.labels.clone().unwrap_or_default(),
             git: checkout(workspace),
+            worktree_stat: None,
             background: workspace.background,
             base_branch: None,
             archived_at: None,

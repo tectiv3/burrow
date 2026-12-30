@@ -181,21 +181,6 @@ async fn new_request_kinds_are_unknown_schema_until_their_units_land() {
             json!({"type": "agent.steer.withdraw.request",
                    "agentId": "a1", "messageId": "m1"}),
         ),
-        (
-            "graph",
-            json!({"type": "checkout.commits.graph.request", "cwd": "/tmp",
-                   "scope": "local", "expanded": [], "limit": 100}),
-        ),
-        (
-            "commit",
-            json!({"type": "checkout.commits.get.request", "cwd": "/tmp",
-                   "sha": "a".repeat(40)}),
-        ),
-        (
-            "file",
-            json!({"type": "checkout.commits.file_diff.request", "cwd": "/tmp",
-                   "sha": "a".repeat(40), "path": "a.txt"}),
-        ),
     ];
     for (id, message) in requests {
         let response = request(&mut ws, id, message.clone()).await;

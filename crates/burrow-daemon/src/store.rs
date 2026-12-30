@@ -14,7 +14,7 @@ use burrow_protocol::codes::DIRECTORY_TOMBSTONES;
 use burrow_protocol::directory::{
     AgentSnapshot, AgentStatus, AttentionReason, Checkout, ProjectDescriptor, ProjectKind,
     ProjectPlacement, StateBucket, SyncCursor, SyncMeta, SyncMode, SyncReason, SyncRemoval,
-    WorkspaceDescriptor, WorkspaceKind,
+    AgentWorkingCheckout, WorkspaceDescriptor, WorkspaceKind, WorktreeStat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -189,6 +189,9 @@ pub struct WorkspaceRecord {
     /// The checkout, when the workspace is a git work tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitFacts>,
+    /// Uncommitted work against HEAD, last known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_stat: Option<WorktreeStat>,
     /// A background workspace: made so by its creator, and listed only to
     /// clients that ask for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -656,7 +659,7 @@ impl Store {
             last_user_message_at,
             setup_status: workspace.setup_status.clone(),
             diff_stat: None,
-            worktree_stat: None,
+            worktree_stat: workspace.git.as_ref().and(workspace.worktree_stat),
             scripts: Vec::new(),
             git_runtime: workspace.git.as_ref().map(|git| {
                 serde_json::json!({
@@ -717,6 +720,104 @@ impl Store {
         self.workspaces.upsert(&id, workspace);
         self.save_workspaces();
         self.workspace_changed(&id).into_iter().collect()
+    }
+
+    /// Applies working checkouts restored off the async threads at startup,
+    /// saving changed records without republishing directory events.
+    pub fn restore_working_checkouts(&mut self, updates: Vec<(String, Option<AgentWorkingCheckout>)>) {
+        for (agent_id, checkout) in updates {
+            if let Some(agent) = self.agents.get(&agent_id).cloned() {
+                if crate::working_checkout::same(agent.working_checkout.as_ref(), checkout.as_ref())
+                {
+                    continue;
+                }
+                let mut agent = agent;
+                agent.working_checkout = checkout;
+                self.save_agent(&agent);
+                if let Some(slot) = self.agents.get_mut(&agent_id) {
+                    *slot = agent;
+                }
+            } else if let Some(agent) = self.archived.get(&agent_id).cloned() {
+                if crate::working_checkout::same(agent.working_checkout.as_ref(), checkout.as_ref())
+                {
+                    continue;
+                }
+                let mut agent = agent;
+                agent.working_checkout = checkout;
+                self.save_agent(&agent);
+                self.archived.insert(agent_id, agent);
+            }
+        }
+    }
+
+    /// Replaces the agent's inferred working checkout and saves its record.
+    pub fn set_working_checkout(
+        &mut self,
+        agent_id: &str,
+        checkout: Option<AgentWorkingCheckout>,
+    ) -> Vec<StoreEvent> {
+        if let Some(agent) = self.agents.get(agent_id).cloned() {
+            if crate::working_checkout::same(agent.working_checkout.as_ref(), checkout.as_ref()) {
+                return Vec::new();
+            }
+            let mut agent = agent;
+            agent.working_checkout = checkout;
+            agent.updated_at = clock::after(&agent.updated_at);
+            return self.upsert_agent(agent);
+        }
+        if let Some(agent) = self.archived.get(agent_id).cloned() {
+            if crate::working_checkout::same(agent.working_checkout.as_ref(), checkout.as_ref()) {
+                return Vec::new();
+            }
+            let mut agent = agent;
+            agent.working_checkout = checkout;
+            agent.updated_at = clock::after(&agent.updated_at);
+            self.save_agent(&agent);
+            self.archived.insert(agent_id.to_string(), agent);
+            self.heads.touch();
+        }
+        Vec::new()
+    }
+
+    /// Records workspace worktree stats, one small persisted record and one
+    /// directory event per changed workspace, so clients observe the new
+    /// snapshot without rewriting the workspace list.
+    pub fn set_workspace_worktree_stats(
+        &mut self,
+        updates: impl IntoIterator<Item = (String, Option<WorktreeStat>)>,
+    ) -> Vec<StoreEvent> {
+        let mut changed = Vec::new();
+        for (id, stat) in updates {
+            let Some(workspace) = self.workspaces.get_mut(&id) else {
+                continue;
+            };
+            if workspace.worktree_stat == stat {
+                continue;
+            }
+            workspace.worktree_stat = stat;
+            changed.push((id, stat));
+        }
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        if let Some(persist) = &self.persist {
+            for (id, stat) in &changed {
+                persist.workspace_stat(id, *stat);
+            }
+        }
+        changed
+            .into_iter()
+            .filter_map(|(id, _)| self.workspace_changed(&id))
+            .collect()
+    }
+
+    /// Records a workspace's latest worktree stat and emits its update.
+    pub fn set_workspace_worktree_stat(
+        &mut self,
+        id: &str,
+        stat: Option<WorktreeStat>,
+    ) -> Vec<StoreEvent> {
+        self.set_workspace_worktree_stats([(id.to_string(), stat)])
     }
 
     /// Titles a workspace, or with none goes back to its derived name.
@@ -1238,6 +1339,7 @@ mod tests {
             pinned_at: None,
             labels: Vec::new(),
             git: None,
+            worktree_stat: None,
             background: false,
             base_branch: None,
             archived_at: None,
@@ -1339,6 +1441,116 @@ mod tests {
         for key in ["backgroundWork", "waitingOn", "waitingSteers", "subagents"] {
             assert!(saved.get(key).is_none(), "{key}");
         }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn workspace_worktree_stat_updates_emit_upserts_and_skip_unchanged() {
+        let mut store = Store::new();
+        let mut first = workspace("w1", "p1");
+        first.git = Some(GitFacts {
+            worktree_root: "/p1".into(),
+            branch: Some("main".into()),
+            remote_url: None,
+            main_repo_root: None,
+            paseo_owned: false,
+        });
+        let mut second = workspace("w2", "p1");
+        second.git = Some(GitFacts {
+            worktree_root: "/p1".into(),
+            branch: Some("other".into()),
+            remote_url: None,
+            main_repo_root: None,
+            paseo_owned: false,
+        });
+        store.upsert_workspace(first);
+        store.upsert_workspace(second);
+        let before = store.workspaces.head_seq();
+        let events = store.set_workspace_worktree_stats([
+            (
+                "w1".into(),
+                Some(WorktreeStat {
+                    additions: 2,
+                    deletions: 1,
+                }),
+            ),
+            (
+                "w2".into(),
+                Some(WorktreeStat {
+                    additions: 1,
+                    deletions: 0,
+                }),
+            ),
+        ]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(store.workspaces.head_seq(), before + 2);
+        for event in &events {
+            let StoreEvent::Workspace {
+                seq,
+                change: WorkspaceChange::Upsert(descriptor),
+            } = event
+            else {
+                panic!("expected workspace upsert: {event:?}");
+            };
+            assert_eq!(descriptor.sync_seq, Some(*seq));
+            assert!(descriptor.worktree_stat.is_some());
+        }
+        let same = store.set_workspace_worktree_stat(
+            "w1",
+            Some(WorktreeStat {
+                additions: 2,
+                deletions: 1,
+            }),
+        );
+        assert!(same.is_empty());
+        let single = store.set_workspace_worktree_stat(
+            "w1",
+            Some(WorktreeStat {
+                additions: 3,
+                deletions: 0,
+            }),
+        );
+        assert_eq!(single.len(), 1);
+    }
+
+    #[test]
+    fn workspace_worktree_stats_persist_without_rewriting_the_workspace_list() {
+        let home =
+            std::env::temp_dir().join(format!("burrow-store-stat-{}", crate::ids::agent_id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (persist, writer, loaded) = crate::persist::Persist::open(&home).unwrap();
+        let mut store = Store::open(persist, loaded);
+        store.upsert_project(project("p1"));
+        store.upsert_workspace(workspace("w1", "p1"));
+        store.persist().unwrap().flush().unwrap();
+        let list_before = std::fs::read(home.join("workspaces.json")).unwrap();
+
+        let stat = WorktreeStat {
+            additions: 2,
+            deletions: 1,
+        };
+        assert_eq!(store.set_workspace_worktree_stat("w1", Some(stat)).len(), 1);
+        store.persist().unwrap().flush().unwrap();
+        assert_eq!(
+            std::fs::read(home.join("workspaces.json")).unwrap(),
+            list_before
+        );
+        assert!(home.join("workspace-stats").join("w1.json").exists());
+        drop(store);
+        writer.close().unwrap();
+
+        let (persist, writer, loaded) = crate::persist::Persist::open(&home).unwrap();
+        assert_eq!(loaded.workspaces[0].worktree_stat, Some(stat));
+        let mut store = Store::open(persist, loaded);
+        assert!(store.set_workspace_worktree_stat("w1", None).len() == 1);
+        store.persist().unwrap().flush().unwrap();
+        drop(store);
+        writer.close().unwrap();
+
+        let (persist, writer, loaded) = crate::persist::Persist::open(&home).unwrap();
+        assert_eq!(loaded.workspaces[0].worktree_stat, None);
+        drop(persist);
+        writer.close().unwrap();
         std::fs::remove_dir_all(&home).unwrap();
     }
 

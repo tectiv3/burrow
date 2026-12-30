@@ -161,7 +161,7 @@ pub(super) fn ensure_live(daemon: &Arc<Daemon>, agent_id: &str) -> Result<Arc<Li
 /// opened since): its conversation is taken from the provider's own
 /// records, once, while the agent's timeline is empty.
 pub(super) fn import_history(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     agent_id: &str,
     provider: &Arc<dyn Provider>,
     cwd: &str,
@@ -184,6 +184,7 @@ pub(super) fn import_history(
             .collect();
         ((), events)
     });
+    crate::working_checkout::infer_and_apply_later(daemon, agent_id);
 }
 
 /// Makes a session the agent's: a new generation, its run started afresh,
@@ -304,6 +305,7 @@ async fn drive(
         }
         live.touch();
         if let ProviderEvent::Item { turn, item } = event {
+            crate::working_checkout::track(&daemon, &agent_id, &item);
             // A row names its turn as the adapter does; one that names
             // none is the running turn's.
             let turn = match turn {
