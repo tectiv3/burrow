@@ -310,22 +310,12 @@ impl Client {
     /// waits as long as the reply takes (`wait_for_finish_request`).
     pub async fn request(
         &mut self,
-        mut message: Value,
+        message: Value,
         within: Option<Duration>,
     ) -> Result<Value, String> {
-        // Not counted from 1: every run would send the same ids, and Paseo
-        // keys a create on its id (see paseo_client::new_request_id).
-        let id = format!("burrow-cli-{}", uuid::Uuid::new_v4().simple());
-        message["requestId"] = id.clone().into();
         let kind = message["type"].as_str().unwrap_or("request").to_string();
-        let frame = json!({"type": "session", "message": message});
-        if let Err(err) = self.ws.send(Message::text(frame.to_string())).await {
-            return Err(dropped(&self.url, &err.to_string()));
-        }
         let reply = self
-            .next_message(within, |message| {
-                message["payload"]["requestId"] == id.as_str()
-            })
+            .exchange(message, within)
             .await
             .map_err(|err| format!("{kind}: {err}"))?;
         if reply["type"] == "rpc_error" {
@@ -336,6 +326,47 @@ impl Client {
             return Err(what.to_string());
         }
         Ok(reply["payload"].clone())
+    }
+
+    /// Like [`Client::request`], but an `rpc_error` keeps its code and message
+    /// so callers can report structured access failures cleanly.
+    pub async fn call(
+        &mut self,
+        message: Value,
+        within: Option<Duration>,
+    ) -> Result<Value, burrow_protocol::envelope::RpcFailure> {
+        let kind = message["type"].as_str().unwrap_or("request").to_string();
+        let reply = self.exchange(message, within).await.map_err(|err| {
+            burrow_protocol::envelope::RpcFailure {
+                code: None,
+                message: format!("{kind}: {err}"),
+            }
+        })?;
+        if reply["type"] == "rpc_error" {
+            return Err(burrow_protocol::envelope::RpcFailure::from_payload(
+                &reply["payload"],
+            ));
+        }
+        Ok(reply["payload"].clone())
+    }
+
+    async fn exchange(
+        &mut self,
+        mut message: Value,
+        within: Option<Duration>,
+    ) -> Result<Value, String> {
+        // Not counted from 1: every run would send the same ids, and Paseo
+        // keys a create on its id (see paseo_client::new_request_id).
+        let id = format!("burrow-cli-{}", uuid::Uuid::new_v4().simple());
+        message["requestId"] = id.clone().into();
+        let frame = json!({"type": "session", "message": message});
+        if let Err(err) = self.ws.send(Message::text(frame.to_string())).await {
+            return Err(dropped(&self.url, &err.to_string()));
+        }
+        self.next_message(within, |message| {
+            message["payload"]["requestId"] == id.as_str()
+        })
+        .await
     }
 
     /// Closes the connection.

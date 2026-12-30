@@ -61,6 +61,7 @@ Driving Burrow:
     burrow stop <agent>                interrupt its turn
     burrow archive <agent>             stop it if it runs, then archive it
     burrow status                      what is running, and whether it answers
+    burrow access status               access policy, invites, accounts and devices
 
   An agent mid-turn: a person's `send` cuts the turn off, as Paseo's CLI
   does; an agent's steers into the turn where the provider can, else waits
@@ -393,6 +394,12 @@ enum Subcommand {
         #[command(flatten)]
         target: Target,
     },
+    /// Manage access control: policy, invitations, accounts and devices.
+    /// Talks to the running daemon; there is no offline administration.
+    Access {
+        #[command(subcommand)]
+        action: AccessAction,
+    },
     /// Search the fleet's agent history through Reef (exact strings, ids, paths).
     Search {
         #[command(flatten)]
@@ -470,6 +477,75 @@ enum SandboxAction {
     },
     /// Edit sandbox.json in $EDITOR; applies on the next stop and start.
     Edit,
+}
+
+/// `burrow access` subcommands.
+#[derive(Debug, clap::Subcommand)]
+enum AccessAction {
+    /// Show the access policy and the account this connection acts as.
+    Status {
+        /// Print the daemon's response payload as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Require invites for direct (non-loopback) connections.
+    Enable {
+        /// Print the daemon's response payload as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Let direct (non-loopback) connections in without an invite.
+    Disable {
+        /// Print the daemon's response payload as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Create an invitation for a new account or another device.
+    Invite {
+        /// Create an invitation for a new account with this name.
+        #[arg(long, value_name = "NAME")]
+        account: Option<String>,
+        /// Add a device to an existing account id.
+        #[arg(long = "add-device", value_name = "ACCOUNT_ID")]
+        add_device: Option<String>,
+        /// How long the invite lasts: 10m, 2h, 1d (default 24h, max 30d).
+        #[arg(long, value_name = "DUR")]
+        expires: Option<String>,
+        /// Host and port to put in the invite link when the endpoint is
+        /// loopback or a wildcard (0.0.0.0 / ::).
+        #[arg(long = "link-address", value_name = "HOST:PORT")]
+        link_address: Option<String>,
+        /// Print the invitation, token and link as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// List accounts, their devices and pending invitations.
+    Ls {
+        /// Print the daemon's response payload as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Revoke an account (acc_… or owner), credential (cred_…) or invitation
+    /// (inv_…).
+    Revoke {
+        /// The id to revoke.
+        id: String,
+        /// Print the daemon's response payload as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: Target,
+    },
 }
 
 /// Shared arguments for `burrow search` and `burrow ask`.
@@ -709,9 +785,53 @@ fn prompt_text(prompt: Option<String>, file: Option<PathBuf>) -> Result<String, 
     Ok(text)
 }
 
+fn access_target(action: &AccessAction) -> &Target {
+    match action {
+        AccessAction::Status { target, .. }
+        | AccessAction::Enable { target, .. }
+        | AccessAction::Disable { target, .. }
+        | AccessAction::Invite { target, .. }
+        | AccessAction::Ls { target, .. }
+        | AccessAction::Revoke { target, .. } => target,
+    }
+}
+
+fn access_op(action: &AccessAction) -> burrow_daemon::access_cli::AccessOp {
+    use burrow_daemon::access_cli::AccessOp;
+    match action {
+        AccessAction::Status { json, .. } => AccessOp::Status { json: *json },
+        AccessAction::Enable { json, .. } => AccessOp::Enable { json: *json },
+        AccessAction::Disable { json, .. } => AccessOp::Disable { json: *json },
+        AccessAction::Invite {
+            account,
+            add_device,
+            expires,
+            link_address,
+            json,
+            ..
+        } => AccessOp::Invite {
+            account: account.clone(),
+            add_device: add_device.clone(),
+            expires: expires.clone(),
+            link_address: link_address.clone(),
+            json: *json,
+        },
+        AccessAction::Ls { json, .. } => AccessOp::Ls { json: *json },
+        AccessAction::Revoke { id, json, .. } => AccessOp::Revoke {
+            id: id.clone(),
+            json: *json,
+        },
+    }
+}
+
 /// Runs one of the commands that talk to a running Burrow, prints what it
 /// says, and exits with its code.
-async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path>) -> ! {
+async fn command(
+    command: Subcommand,
+    listen: &[SocketAddr],
+    state: Option<&Path>,
+    require_tls: bool,
+) -> ! {
     use burrow_daemon::client::Client;
     use burrow_daemon::commands::{self, Failed};
     let (name, target) = match &command {
@@ -726,6 +846,7 @@ async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path
         Subcommand::Label { target, .. } => ("label", target),
         Subcommand::Stop { target, .. } => ("stop", target),
         Subcommand::Archive { target, .. } => ("archive", target),
+        Subcommand::Access { action } => ("access", access_target(action)),
         Subcommand::Search { find, .. } => ("search", &find.target),
         Subcommand::Ask { find } => ("ask", &find.target),
         Subcommand::Pin
@@ -763,6 +884,12 @@ async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path
             return Ok(report.render());
         }
         let mut client = Client::connect_with(&endpoint, credential.as_ref()).await?;
+        if let Subcommand::Access { action } = &command {
+            let op = access_op(action);
+            let out = burrow_daemon::access_cli::run(&mut client, op, &endpoint, require_tls).await;
+            client.close().await;
+            return out;
+        }
         if let Subcommand::Search { find, cursor } = command {
             let out = run_find(&mut client, "search", find, cursor).await;
             client.close().await;
@@ -1444,7 +1571,7 @@ async fn main() -> anyhow::Result<()> {
         // Only looked at: a command never moves a state directory.
         Some(other) => {
             let state = args.home.clone().or_else(home::existing_home);
-            command(other, &args.listen, state.as_deref()).await
+            command(other, &args.listen, state.as_deref(), args.require_tls).await
         }
     }
     let log = std::env::var_os("BURROW_LOG");
