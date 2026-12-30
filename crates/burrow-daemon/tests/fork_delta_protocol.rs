@@ -68,7 +68,7 @@ async fn request(ws: &mut Ws, id: &str, mut message: Value) -> Value {
 }
 
 #[tokio::test]
-async fn server_info_and_status_report_commit_without_new_features() {
+async fn server_info_and_status_report_commit_and_landed_features() {
     let running = daemon().await;
     let (mut ws, welcome) = connect(&running).await;
     let hello = &welcome["message"]["payload"];
@@ -80,6 +80,18 @@ async fn server_info_and_status_report_commit_without_new_features() {
                 "{flag} must not be advertised yet"
             );
         }
+    }
+    for flag in [
+        "sandboxStatus",
+        "usageSources",
+        "providerUsageList",
+        "usageReportUpdates",
+    ] {
+        assert_eq!(
+            hello["features"].get(flag),
+            Some(&Value::Bool(true)),
+            "{flag}"
+        );
     }
     assert_eq!(
         hello["features"].get("checkoutDiffAll"),
@@ -103,8 +115,12 @@ async fn server_info_and_status_report_commit_without_new_features() {
     .await;
     assert_eq!(status["type"], "daemon.get_status.response");
     assert_eq!(status["payload"]["commit"], env!("BURROW_COMMIT"));
-    assert_eq!(status["payload"]["sandbox"]["mode"], "off");
-    assert!(status["payload"]["sandbox"]["hash"].is_null());
+    let expected_mode = if std::env::var("PASEO_SANDBOX").as_deref() == Ok("seatbelt") {
+        "seatbelt"
+    } else {
+        "off"
+    };
+    assert_eq!(status["payload"]["sandbox"]["mode"], expected_mode);
     assert!(status["payload"]["sandbox"]["configFile"].is_string());
     assert!(status["payload"]["sandbox"]["restartRequired"].is_boolean());
     running.shutdown().await;

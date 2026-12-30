@@ -40,6 +40,7 @@ pub mod provider_subagents;
 pub mod push;
 mod reply_images;
 pub mod router;
+pub mod sandbox;
 pub mod schedules;
 pub mod seed;
 pub mod server;

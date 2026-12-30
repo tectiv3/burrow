@@ -30,6 +30,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use burrow_provider::sandbox::{SandboxState, read_sandbox_state};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -52,6 +53,11 @@ pub struct LockInfo {
     pub boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_managed: Option<bool>,
+    /// What the process's environment claimed at start. Agents can write this
+    /// file, so it is advisory: status and the restart warning use it, no
+    /// policy does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxState>,
 }
 
 /// Paseo's home: `$PASEO_HOME` (`~` expanded), else `~/.paseo`.
@@ -210,6 +216,7 @@ fn take_file(
             server_id: Some(server_id.to_string()),
             boot_id: boot_id(),
             desktop_managed: None,
+            sandbox: Some(read_sandbox_state()),
         };
         match publish(&path, lock) {
             Ok(()) => {
@@ -290,6 +297,16 @@ fn running_lock(home: &Path, file: &str) -> Option<LockInfo> {
     owner_running(&lock).then_some(lock)
 }
 
+/// The live lock Burrow itself holds in `burrow_home`.
+pub fn live_burrow_lock(burrow_home: &Path) -> Option<LockInfo> {
+    running_lock(burrow_home, BURROW_FILE)
+}
+
+/// The live lock a daemon holds in Paseo's home.
+pub fn live_paseo_lock(paseo_home: &Path) -> Option<LockInfo> {
+    running_lock(paseo_home, FILE)
+}
+
 /// `isPidLockOwnerRunning`: written during this boot, and its pid runs.
 pub fn owner_running(lock: &LockInfo) -> bool {
     written_this_boot(lock) && pid_running(lock.pid)
@@ -340,7 +357,14 @@ fn pid_running(pid: u32) -> bool {
     if Path::new("/proc/self").exists() {
         return Path::new(&format!("/proc/{pid}")).exists();
     }
-    std::process::Command::new("ps")
+    let program = match burrow_provider::sandbox::process_table_command() {
+        Ok(program) => program,
+        Err(error) => {
+            warn!(%error, "cannot check whether a pid runs without the sandbox ps helper");
+            return true;
+        }
+    };
+    std::process::Command::new(program)
         .args(["-p", &pid.to_string(), "-o", "pid="])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -543,6 +567,7 @@ mod tests {
             server_id: Some("srv_paseo".into()),
             boot_id: boot_id(),
             desktop_managed: None,
+            sandbox: Some(read_sandbox_state()),
         };
         let text = serde_json::to_string(&other).unwrap();
         fs::write(home.join(FILE), &text).unwrap();
@@ -576,6 +601,7 @@ mod tests {
             server_id: None,
             boot_id: Some("an-earlier-boot".into()),
             desktop_managed: None,
+            sandbox: None,
         };
         for stale in [
             serde_json::to_string(&gone).unwrap(),

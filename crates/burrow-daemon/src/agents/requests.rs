@@ -429,6 +429,12 @@ pub(super) fn takes_mode(
     let listed = daemon.read(|store| {
         (store.find_agent(agent_id)).is_some_and(|a| a.available_modes.iter().any(|m| m.id == mode))
     });
+    let provider_id = info
+        .map(|info| info.id.clone())
+        .or_else(|| daemon.read(|store| store.find_agent(agent_id).map(|a| a.provider.clone())));
+    if let Some(provider) = provider_id.and_then(|id| daemon.agents.provider(&id)) {
+        provider.validate_mode(mode)?;
+    }
     if listed || info.is_some_and(|info| info.modes.iter().any(|m| m.id == mode)) {
         return Ok(());
     }

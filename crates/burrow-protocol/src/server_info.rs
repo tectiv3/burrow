@@ -163,7 +163,6 @@ pub mod feature {
 /// The fork-delta feature flags each port unit owns and advertises once its
 /// handler is implemented. None of these is in [`P0_FEATURES`] yet.
 pub const PORT_GATES: &[(&str, &[&str])] = &[
-    ("unit 2", &[feature::SANDBOX_STATUS]),
     ("unit 3", &[feature::COMMIT_GRAPH]),
     (
         "unit 4a",
@@ -230,6 +229,7 @@ pub const P0_FEATURES: &[&str] = &[
     feature::USAGE_SOURCES,
     feature::PROVIDER_USAGE_LIST,
     feature::USAGE_REPORT_UPDATES,
+    feature::SANDBOX_STATUS,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -309,6 +309,7 @@ mod tests {
         assert_eq!(payload["features"]["importSessionWorkspaceTarget"], true);
         assert_eq!(payload["features"]["importSessionSearch"], true);
         assert_eq!(payload["features"]["checkoutDiffAll"], true);
+        assert_eq!(payload["features"]["sandboxStatus"], true);
         for queue in [
             "agentActiveTurnBehaviors",
             "nonAgentMessageQueue",
@@ -325,7 +326,7 @@ mod tests {
         ] {
             assert_eq!(payload["features"][archive], true, "{archive}");
         }
-        for usage in ["usageSources", "providerUsageList", "usageReportUpdates"] {
+        for usage in ["usageSources", "providerUsageList", "usageReportUpdates", "sandboxStatus"] {
             assert_eq!(payload["features"][usage], true, "{usage}");
         }
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
@@ -354,7 +355,6 @@ mod tests {
     #[test]
     fn port_gates_map_every_new_flag_to_exactly_one_unit() {
         let expected: &[(&str, &[&str])] = &[
-            ("unit 2", &["sandboxStatus"]),
             ("unit 3", &["commitGraph"]),
             (
                 "unit 4a",
@@ -376,7 +376,7 @@ mod tests {
             .collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 9);
+        assert_eq!(seen.len(), 8);
         for flag in ["usageSources", "providerUsageList", "usageReportUpdates"] {
             assert!(P0_FEATURES.contains(&flag), "{flag} must be advertised");
             assert!(!seen.contains(&flag), "{flag} must leave PORT_GATES");

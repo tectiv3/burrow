@@ -22,6 +22,7 @@ pub mod echo;
 pub mod group;
 pub mod owner_only;
 pub mod process;
+pub mod sandbox;
 pub mod session_bus;
 
 use serde_json::Value;
@@ -525,6 +526,11 @@ pub trait Provider: Send + Sync {
     fn info(&self) -> ProviderInfo;
     /// Starts a session. Must be called inside a tokio runtime.
     fn start(&self, spec: SessionSpec) -> Result<Session, ProviderError>;
+    /// Whether this provider can run `mode` here, and why not when it
+    /// cannot. Refused before a session is created or its mode changed.
+    fn validate_mode(&self, _mode: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The conversation of a provider session, from the provider's own
     /// records (Claude's transcript files). Used when Burrow has no
     /// timeline of its own for a session it resumes.

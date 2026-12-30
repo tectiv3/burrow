@@ -12,6 +12,10 @@
 #
 # The binary is ~/burrow/burrow (%h is your home). Its state is the default,
 # ~/.burrow. Port 6797 runs it next to Paseo's daemon, which has 6767.
+#
+# It launches through `burrow sandbox exec`; enabling the sandbox in
+# $XDG_CONFIG_HOME/paseo/sandbox.json with a direct `burrow --listen` unit
+# makes the daemon refuse to start.
 
 [Unit]
 Description=Burrow: Paseo-protocol agent daemon
@@ -27,7 +31,7 @@ Environment=ANTHROPIC_BASE_URL=http://127.0.0.1:8082
 # leading - lets the service start without one.
 EnvironmentFile=-%h/.config/burrow/env
 # Without --password-file, 0.0.0.0 only on a locked-down network or tailnet.
-ExecStart=%h/burrow/burrow --listen 0.0.0.0:6797
+ExecStart=%h/burrow/burrow sandbox exec -- --listen 0.0.0.0:6797
 Restart=always
 RestartSec=5
 # Keep Burrow and its other agents running when the kernel kills one of

@@ -202,6 +202,9 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
     let settings = Settings {
         cwd: CWD.into(),
         mode: Some("auto".into()),
+        // Fixtures recorded an unsandboxed session; keep an inherited
+        // PASEO_SANDBOX out of the expected frames.
+        sandboxed: false,
         ..Settings::default()
     };
     let catalog = Arc::new(Mutex::new(Catalog::default()));
@@ -921,6 +924,7 @@ async fn play_recorded(trace: &str, resume: Option<&str>, first_turn: u64) -> Ve
         thinking: Some("low".into()),
         system_prompt: None,
         mcp_servers: Vec::new(),
+        sandboxed: false,
     };
     let catalog = Arc::new(Mutex::new(Catalog::default()));
     let session = Session::new(
