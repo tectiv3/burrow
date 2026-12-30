@@ -91,8 +91,9 @@ once the VPN is up (after a reboot, say), is picked up on its own. On a laptop t
 networks, list loopback and the VPN rather than `0.0.0.0`, or give Burrow a password.
 
 Then add the host in crusteo (`127.0.0.1:6797`, or `192.0.2.10:6797` from elsewhere) or in
-Reef's `hosts.json`. It reports its version to clients as `<version>-burrow` (`0.2.0-internal-<commit>-burrow` for
-a build between releases). Every flag is in
+Reef's `hosts.json`. It reports its version to clients as `<version>-burrow+<shortcommit>`
+(`0.2.0-internal-<shortcommit>-burrow` for a build between releases), with `-dirty` after the commit
+for a build from an edited checkout. Every flag is in
 [README.md](README.md#run-it-next-to-paseo); `BURROW_LOG=debug` turns on verbose logs.
 
 ## Drive it

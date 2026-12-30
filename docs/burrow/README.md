@@ -162,7 +162,7 @@ Reef.
 | `--gemini-bin`, `--no-gemini` | `gemini` on PATH | Gemini CLI is offered when found, run as `<bin> --acp`. |
 | `--echo-provider` | off | A provider that answers from the prompt text, for trying clients without a model. |
 | `sandbox` | off | `burrow sandbox show\|edit\|exec -- --listen …`: macOS Seatbelt policy at `$XDG_CONFIG_HOME/paseo/sandbox.json`; a direct start refuses when it is enabled. Burrow's home (`--home`/`BURROW_HOME`) and `--worktrees-root` are granted read-write. See [install.md](install.md#macos-seatbelt-sandbox). |
-| `--server-id`, `--hostname`, `--advertise-version` | taken from home, the OS, and `<version>-burrow` | What `server_info` reports. |
+| `--server-id`, `--hostname`, `--advertise-version` | taken from home, the OS, and `<version>-burrow+<shortcommit>` | What `server_info` reports. |
 | `--seed-demo` | off | Adds a placeholder project and agent to an empty home. |
 | `--allow-host`, `--allow-origin` | none | Extra `Host` values, and the `Origin` values, to accept at upgrade. `--allow-origin` replaces the default, `https://app.paseo.sh`, as Paseo's `cors.allowedOrigins` does; `'*'` accepts any origin. |
 

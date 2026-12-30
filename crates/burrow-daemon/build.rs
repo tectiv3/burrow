@@ -91,9 +91,9 @@ fn version(commit: &str) -> String {
     }
 }
 
-/// `BURROW_COMMIT` when it is set (a build from a source tarball can pass
-/// it), else git's short HEAD, else HEAD read from git's files, else
-/// "unknown".
+/// `BURROW_COMMIT` when it is set (a build from a source tarball or flake can
+/// pass it), else git's full HEAD plus `-dirty` when the worktree has changes,
+/// else HEAD read from git's files, else "unknown".
 fn commit() -> String {
     println!("cargo:rerun-if-env-changed=BURROW_COMMIT");
     if let Ok(commit) = std::env::var("BURROW_COMMIT")
@@ -115,12 +115,47 @@ fn commit() -> String {
         println!("cargo:rerun-if-changed={dir}/HEAD");
         println!("cargo:rerun-if-changed={dir}/logs/HEAD");
     }
-    git(&["rev-parse", "--short", "HEAD"])
+    watch_worktree(&git);
+    let head = git(&["rev-parse", "HEAD"])
         .or_else(head_from_files)
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if head == "unknown" {
+        return head;
+    }
+    let dirty = git(&["status", "--porcelain"]).is_some_and(|status| !status.is_empty());
+    if dirty { format!("{head}-dirty") } else { head }
 }
 
-/// HEAD's short commit read from git's files, for a git that cannot follow
+/// Emits rerun paths for every top-level entry git knows, so an edit, add or
+/// delete in the checkout rebuilds this script and refreshes the `-dirty`
+/// marker. The ignored `target` directory is left out.
+fn watch_worktree(git: &impl Fn(&[&str]) -> Option<String>) {
+    let Some(toplevel) = git(&["rev-parse", "--show-toplevel"]) else {
+        return;
+    };
+    let Some(files) = git(&[
+        "ls-files",
+        "--full-name",
+        "-co",
+        "--exclude-standard",
+        "--",
+        ":/",
+    ]) else {
+        return;
+    };
+    let mut tops = std::collections::BTreeSet::new();
+    for path in files.lines() {
+        if let Some(top) = path.split('/').next().filter(|top| !top.is_empty()) {
+            tops.insert(top.to_string());
+        }
+    }
+    let toplevel = Path::new(&toplevel);
+    for top in tops {
+        println!("cargo:rerun-if-changed={}", toplevel.join(top).display());
+    }
+}
+
+/// HEAD's full commit read from git's files, for a git that cannot follow
 /// the checkout: a worktree made from WSL names its git dir `/mnt/d/...`,
 /// which Windows' git cannot open.
 fn head_from_files() -> Option<String> {
@@ -171,5 +206,5 @@ fn head_from_files() -> Option<String> {
             }
         }
     };
-    (full.len() >= 7 && full.bytes().all(|b| b.is_ascii_hexdigit())).then(|| full[..7].to_string())
+    (full.len() >= 7 && full.bytes().all(|b| b.is_ascii_hexdigit())).then_some(full)
 }

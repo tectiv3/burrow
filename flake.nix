@@ -59,6 +59,7 @@
             pname = "burrow";
             version = (pkgs.lib.importTOML ./Cargo.toml).workspace.package.version;
             src = self;
+            BURROW_COMMIT = self.rev or self.dirtyRev or "unknown";
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [
               "-p"

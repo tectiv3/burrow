@@ -201,18 +201,38 @@ pub fn local_endpoint(bound: SocketAddr, also: &[SocketAddr]) -> String {
     bound.to_string()
 }
 
-/// What Burrow tells clients it is: `0.2.0-burrow` for a release, and
-/// `0.2.0-internal-<commit>-burrow` for a build of `next` between releases,
-/// whose commit is the only thing that tells two such builds apart.
+/// What Burrow tells clients it is: `0.2.0-burrow+<shortcommit>` for a
+/// release, and `0.2.0-internal-<shortcommit>-burrow` for a build of `next`
+/// between releases. `<shortcommit>` carries `-dirty` for a build from an
+/// edited checkout, so every build is distinguishable.
 pub fn default_version() -> String {
     advertised(env!("CARGO_PKG_VERSION"), env!("BURROW_COMMIT"))
 }
 
 fn advertised(version: &str, commit: &str) -> String {
+    let commit = short_commit(commit);
     if version.ends_with("-internal") {
         format!("{version}-{commit}-burrow")
     } else {
-        format!("{version}-burrow")
+        format!("{version}-burrow+{commit}")
+    }
+}
+
+fn short_commit(commit: &str) -> String {
+    let commit = commit.trim();
+    let (hash, dirty) = match commit.strip_suffix("-dirty") {
+        Some(hash) => (hash, true),
+        None => (commit, false),
+    };
+    let short: String = if hash.is_empty() {
+        "unknown".to_string()
+    } else {
+        hash.chars().take(7).collect()
+    };
+    if dirty {
+        format!("{short}-dirty")
+    } else {
+        short
     }
 }
 
@@ -519,11 +539,25 @@ mod tests {
     use super::advertised;
 
     #[test]
-    fn an_internal_build_advertises_its_commit() {
+    fn every_build_advertises_its_commit() {
+        let full = "3f6d979a1b2c3d4e5f60718293a4b5c6d7e8f901";
         assert_eq!(
             advertised("0.2.0-internal", "3f6d979"),
             "0.2.0-internal-3f6d979-burrow"
         );
-        assert_eq!(advertised("0.2.0", "3f6d979"), "0.2.0-burrow");
+        assert_eq!(
+            advertised("0.2.0-internal", full),
+            "0.2.0-internal-3f6d979-burrow"
+        );
+        assert_eq!(
+            advertised("0.2.0-internal", &format!("{full}-dirty")),
+            "0.2.0-internal-3f6d979-dirty-burrow"
+        );
+        assert_eq!(advertised("0.2.0", full), "0.2.0-burrow+3f6d979");
+        assert_eq!(
+            advertised("0.2.0", &format!("{full}-dirty")),
+            "0.2.0-burrow+3f6d979-dirty"
+        );
+        assert_eq!(advertised("0.2.0", "unknown"), "0.2.0-burrow+unknown");
     }
 }

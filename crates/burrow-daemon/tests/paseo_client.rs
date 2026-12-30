@@ -58,7 +58,11 @@ async fn crusteo_client_connects_and_bootstraps() {
     let info = connected(&events).await;
     assert_eq!(info.server_id, running.daemon.config.server_id);
     assert_eq!(info.hostname, "example-host");
-    assert!(info.version.ends_with("-burrow"));
+    assert_eq!(info.version, burrow_daemon::daemon::default_version());
+    assert!(
+        info.version
+            .starts_with(concat!(env!("CARGO_PKG_VERSION"), "-burrow"))
+    );
     for feature in [
         "directorySync",
         "projectList",

@@ -226,7 +226,7 @@ mod tests {
     fn the_report_counts_agents_and_names_missing_providers() {
         let info = json!({"status": "server_info", "serverId": "srv_a", "hostname": "box",
                           "version": "0.13.0", "features": {"burrowFleetRouting": true}});
-        let status = json!({"serverId": "srv_a", "version": "0.1.0-burrow", "pid": null,
+        let status = json!({"serverId": "srv_a", "version": "0.1.0-burrow+3f6d979", "pid": null,
             "startedAt": "2026-11-08T00:00:00Z",
             "providers": [{"provider": "claude", "available": true, "error": null},
                           {"provider": "pi", "available": false, "error": "its CLI was not found"}]});
@@ -238,7 +238,7 @@ mod tests {
         ]});
         let report = report("127.0.0.1:6767", &info, &status, &agents);
         assert_eq!(
-            report.version, "0.1.0-burrow",
+            report.version, "0.1.0-burrow+3f6d979",
             "the daemon's own version wins"
         );
         assert_eq!(report.offered, ["claude"]);
@@ -250,7 +250,9 @@ mod tests {
         assert_eq!((report.asking, report.attention), (1, 1));
         let text = report.render();
         assert!(
-            text.starts_with("Burrow 0.1.0-burrow on box, answering at ws://127.0.0.1:6767/ws\n"),
+            text.starts_with(
+                "Burrow 0.1.0-burrow+3f6d979 on box, answering at ws://127.0.0.1:6767/ws\n"
+            ),
             "{text}"
         );
         assert!(text.contains("  not pi: its CLI was not found\n"), "{text}");
