@@ -524,7 +524,7 @@ Still open:
 1. **Clients.** The official desktop and mobile apps as well as Crusteo and Reef? The
    official apps need more of P2 before they feel complete.
 2. **Version string.** The apps display `server_info.version` and warn when it differs from
-   their own. Report `0.1.0-burrow` (the current default), or the Paseo version we are
+   their own. Report `0.1.0-burrow+<shortcommit>` (the current default), or the Paseo version we are
    compatible with?
 3. **Side-by-side trials.** What counts as "as good or better" before a host switches over?
    For example: the same transcripts, the same latency, and memory use over a week.
