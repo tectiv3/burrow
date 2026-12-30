@@ -1267,6 +1267,7 @@ fn run_sandbox(
                     "exists": exists,
                     "running": status.running,
                     "configured": status.configured,
+                    "restartRequired": status.restart_required,
                     "config": config_value,
                 });
                 if status.restart_required {
