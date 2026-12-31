@@ -143,6 +143,15 @@ pub fn handle(
         }
         "workspace.archive.list.request" => parse(&message).and_then(|r| archive_list(daemon, r)),
         "file_explorer_request" => crate::file_explorer::handle(daemon, subs, caller, &message),
+        "fs.entry.create.request" => {
+            crate::file_explorer::handle_entry_create(daemon, caller, &message)
+        }
+        "fs.file.write.request" => {
+            crate::file_explorer::handle_file_write(daemon, caller, &message)
+        }
+        "file.upload.request" => {
+            crate::file_upload::handle_request(daemon, &mut subs.uploads, &message)
+        }
         "client_heartbeat" => parse(&message).map(|r| heartbeat(daemon, subs, r)),
         "register_push_token" => parse(&message).map(|r| register_push(daemon, subs, r)),
         "push.unregister.request" => parse(&message).map(|r| unregister_push(daemon, r)),

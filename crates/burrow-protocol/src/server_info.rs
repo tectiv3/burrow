@@ -49,6 +49,12 @@ pub mod feature {
     /// `0x31` chunked framing in both directions, negotiated by hello
     /// capability `binary_chunking_v1`.
     pub const BINARY_CHUNKING_V1: &str = "binaryChunkingV1";
+    /// `fs.entry.create.request` (exclusive file create and directory mkdir).
+    pub const FS_ENTRY_OPS: &str = "fsEntryOps";
+    /// `fs.file.write.request`: atomic edits with revision/timestamp guards.
+    pub const WORKSPACE_FILE_EDITING: &str = "workspaceFileEditing";
+    /// `fs.file.write.request` accepts `contentEncoding: "base64"`.
+    pub const FILE_BYTE_WRITES: &str = "fileByteWrites";
     /// Workspaces are identified by id, several to a directory:
     /// `workspace.create.request` always makes a new one.
     pub const WORKSPACE_MULTIPLICITY: &str = "workspaceMultiplicity";
@@ -197,6 +203,9 @@ pub const P0_FEATURES: &[&str] = &[
     feature::PROJECT_CREATE_DIRECTORY,
     feature::PROJECT_REMOVE,
     feature::BINARY_CHUNKING_V1,
+    feature::FS_ENTRY_OPS,
+    feature::WORKSPACE_FILE_EDITING,
+    feature::FILE_BYTE_WRITES,
     feature::WORKSPACE_MULTIPLICITY,
     feature::AGENT_MESSAGE_PROVENANCE,
     feature::WORKSPACE_SORT_TIMES,
@@ -389,18 +398,9 @@ mod tests {
         assert_eq!(payload["features"]["stableProjectIdentity"], true);
         assert_eq!(payload["features"]["projectRemove"], true);
         assert_eq!(payload["features"]["binaryChunkingV1"], true);
-        assert!(
-            !payload["features"]
-                .as_object()
-                .unwrap()
-                .contains_key("fsEntryOps")
-        );
-        assert!(
-            !payload["features"]
-                .as_object()
-                .unwrap()
-                .contains_key("workspaceFileEditing")
-        );
+        assert_eq!(payload["features"]["fsEntryOps"], true);
+        assert_eq!(payload["features"]["workspaceFileEditing"], true);
+        assert_eq!(payload["features"]["fileByteWrites"], true);
         assert_eq!(payload["features"]["agentMessageProvenance"], true);
         assert_eq!(payload["features"]["daemonStatusRpc"], true);
         assert_eq!(payload["features"]["agentThinkingUpdate"], true);

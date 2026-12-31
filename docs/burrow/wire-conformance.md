@@ -112,3 +112,11 @@ All return `rpc_error` with `code: "unknown_schema"`, message `Unknown request, 
 - Reran `src/server/websocket-server.file-transfer.e2e.test.ts -t "malformed chunk metadata"`: 1 passed (2 skipped). The other file-transfer cases still need P0.2's binary `file_explorer_request` streaming and P0.3's upload store.
 - Reran `src/server/daemon-e2e/oversized-message.e2e.test.ts`: 1 passed (oversized creation rejected with connection kept up), 2 failed outside P0.1 — `fails the send` needs the unavailable `claude` provider; large-response progress still lacks `checkout.diff.get.request`.
 - `frame-compression.e2e.test.ts` deflate-raw cases remain explicitly out of scope; only unencoded chunking exists.
+
+## P0.3 FS writes + upload delta (uncommitted)
+
+- `server_info.features.fsEntryOps`, `workspaceFileEditing` and `fileByteWrites` are advertised now; byte writes are implemented via `contentEncoding: "base64"`.
+- `fs.entry.create.request` creates files with exclusive `wx` mode `0644` and directories non-recursively; existing names return `success:false` with `"<name>" already exists`, with the Paseo daemon-state guard and workspace containment applied.
+- `fs.file.write.request` performs atomic `.paseo-<uuid>.tmp` replace with `expectedRevision` preferred over `expectedModifiedAt`, returns `written`/`conflict`/`error` per Paseo, and never creates missing files.
+- `file.upload.request` begins a connection-scoped upload collected from `0x10`/`0x11`/`0x12` frames via `UploadCollector`; complete uploads land in `<paseoHome>/uploads/upload_<uuid>/<sanitized name>` and answer `file.upload.response` with the absolute attachment path. Malformed frames stay dropped per P0.1; partial/early-close uploads leave no files.
+- Rust tests: `crates/burrow-daemon/tests/file_writes.rs` plus existing `file_explorer`, `frame_transport`, `wire` suites. Conformance fixtures for these handlers were not rerun in this component.

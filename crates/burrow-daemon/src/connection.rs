@@ -1110,14 +1110,20 @@ async fn session(
                     {
                         // Malformed file-transfer frames decode to None and
                         // are dropped, not turned into a protocol close or a
-                        // binary error frame. P0.3 connects valid frames to
-                        // its pending upload store.
+                        // binary error frame.
                         match file_transfer::decode_file_transfer_frame(&bytes) {
-                            Some(frame) => debug!(
-                                request_id = frame.request_id(),
-                                opcode = frame.opcode(),
-                                "file transfer frame ignored without a pending upload"
-                            ),
+                            Some(frame) => {
+                                let request_id = frame.request_id().to_string();
+                                let opcode = frame.opcode();
+                                match subs.uploads.receive_frame(frame) {
+                                    Some(response) => out.send(&response),
+                                    None => debug!(
+                                        request_id,
+                                        opcode,
+                                        "file transfer frame ignored or buffered"
+                                    ),
+                                }
+                            }
                             None => debug!("malformed file transfer frame dropped"),
                         }
                     }

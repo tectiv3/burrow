@@ -7,10 +7,13 @@
 
 use std::cmp::Ordering;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use burrow_protocol::access::Permission;
 use burrow_protocol::envelope::session;
 use burrow_protocol::file_transfer::{
@@ -30,10 +33,16 @@ const DAEMON_STATE_ACCESS_MESSAGE: &str = "Access to Paseo daemon state is not a
 const ACCESS_OUTSIDE_WORKSPACE_MESSAGE: &str = "Access outside of workspace is not allowed";
 const CWD_REQUIRED: &str = "cwd is required";
 const FILE_TOO_LARGE: &str = "File is too large to display";
+const FILE_TOO_LARGE_TO_EDIT: &str = "File is too large to edit";
+const BINARY_CANNOT_BE_EDITED: &str = "Binary files cannot be edited";
 const NOT_A_FILE: &str = "Requested path is not a file";
 const NOT_A_DIRECTORY: &str = "Requested path is not a directory";
+const PARENT_NOT_A_DIRECTORY: &str = "Parent path is not a directory";
+const INVALID_NAME: &str = "Invalid name";
+const NAME_SEPARATORS: &str = "Name cannot contain path separators";
 const FILE_CHANGED: &str = "File changed during transfer";
 const FILE_TYPE_SAMPLE_BYTES: usize = 8192;
+const MAX_EDITABLE_FILE_BYTES: u64 = 1024 * 1024;
 
 const USER_CONTENT_DIRECTORIES: [&str; 5] = [
     "uploads",
@@ -95,8 +104,7 @@ pub(crate) fn handle(
         return Err(Failure::Schema);
     }
     let frames = subs.frames.clone();
-    let owner = caller.permissions.contains(&Permission::DaemonManage)
-        && caller.permissions.contains(&Permission::AccessManage);
+    let owner = is_owner(caller);
     let guard = guard_for(daemon);
     let binary_requested = request.accept_binary == Some(true);
     match fulfill(daemon, &guard, owner, frames.as_ref(), &request) {
@@ -112,6 +120,120 @@ pub(crate) fn handle(
             }
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryCreateRequest {
+    request_id: String,
+    cwd: String,
+    parent_path: String,
+    name: String,
+    kind: EntryKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileWriteRequest {
+    request_id: String,
+    cwd: String,
+    path: String,
+    content: String,
+    #[serde(default)]
+    content_encoding: Option<WriteContentEncoding>,
+    expected_modified_at: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+enum WriteContentEncoding {
+    #[serde(rename = "utf-8")]
+    Utf8,
+    #[serde(rename = "base64")]
+    Base64,
+}
+
+pub(crate) fn handle_entry_create(
+    daemon: &Daemon,
+    caller: &AccessCaller,
+    message: &Value,
+) -> Outcome {
+    let request = EntryCreateRequest::deserialize(message).map_err(|_| Failure::Schema)?;
+    let guard = guard_for(daemon);
+    let owner = is_owner(caller);
+    let target_path = join_node_path(&request.parent_path, &request.name);
+    let result = if request.cwd.trim().is_empty() {
+        Err(CWD_REQUIRED.to_string())
+    } else if guard.reaches(owner, &request.cwd, &request.parent_path)
+        || guard.reaches(owner, &request.cwd, &target_path)
+    {
+        Err(DAEMON_STATE_ACCESS_MESSAGE.to_string())
+    } else {
+        create_explorer_entry(
+            &request.cwd,
+            &request.parent_path,
+            &request.name,
+            request.kind,
+        )
+    };
+    let (path, success, error) = match result {
+        Ok(path) => (json!(path), true, Value::Null),
+        Err(error) => (Value::Null, false, json!(error)),
+    };
+    Ok(vec![session(
+        "fs.entry.create.response",
+        json!({
+            "cwd": request.cwd,
+            "parentPath": request.parent_path,
+            "path": path,
+            "success": success,
+            "error": error,
+            "requestId": request.request_id,
+        }),
+    )])
+}
+
+pub(crate) fn handle_file_write(
+    daemon: &Daemon,
+    caller: &AccessCaller,
+    message: &Value,
+) -> Outcome {
+    let request = FileWriteRequest::deserialize(message).map_err(|_| Failure::Schema)?;
+    let guard = guard_for(daemon);
+    let owner = is_owner(caller);
+    let result = if request.cwd.trim().is_empty() {
+        write_error_result(CWD_REQUIRED)
+    } else if guard.reaches(owner, &request.cwd, &request.path) {
+        write_error_result(DAEMON_STATE_ACCESS_MESSAGE)
+    } else {
+        write_explorer_file(
+            &request.cwd,
+            &request.path,
+            &request.content,
+            request
+                .content_encoding
+                .unwrap_or(WriteContentEncoding::Utf8),
+            &request.expected_modified_at,
+            request.expected_revision.as_deref(),
+        )
+    };
+    Ok(vec![session(
+        "fs.file.write.response",
+        json!({"result": result, "requestId": request.request_id}),
+    )])
+}
+
+fn is_owner(caller: &AccessCaller) -> bool {
+    caller.permissions.contains(&Permission::DaemonManage)
+        && caller.permissions.contains(&Permission::AccessManage)
 }
 
 fn requested_path(request: &FileExplorerRequest) -> String {
@@ -263,17 +385,24 @@ fn legacy_attachment_path(daemon: &Daemon, requested: &str) -> Option<(String, S
 // Daemon-state guard
 // ---------------------------------------------------------------------------
 
+pub(crate) fn daemon_paseo_home(daemon: &Daemon) -> PathBuf {
+    let paseo_home = daemon.config.paseo_home.clone().unwrap_or_else(|| {
+        let user_home = user_home();
+        crate::paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home)
+    });
+    lexical_normalize(&absolutize(&paseo_home))
+}
+
 struct DaemonStateGuard {
     paseo_home: PathBuf,
     readable_roots: Vec<PathBuf>,
 }
 
 fn guard_for(daemon: &Daemon) -> DaemonStateGuard {
-    let paseo_home = daemon.config.paseo_home.clone().unwrap_or_else(|| {
-        let user_home = user_home();
-        crate::paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home)
-    });
-    DaemonStateGuard::new(paseo_home, daemon.config.worktrees_root.clone())
+    DaemonStateGuard::new(
+        daemon_paseo_home(daemon),
+        daemon.config.worktrees_root.clone(),
+    )
 }
 
 impl DaemonStateGuard {
@@ -568,6 +697,279 @@ fn read_explorer_file(root: &str, relative_path: &str) -> Result<Value, String> 
         payload["content"] = content.into();
     }
     Ok(payload)
+}
+
+fn join_node_path(parent: &str, name: &str) -> String {
+    let combined = match (parent.is_empty(), name.is_empty()) {
+        (true, _) => name.to_string(),
+        (_, true) => parent.to_string(),
+        _ => format!("{parent}/{name}"),
+    };
+    lexical_normalize(Path::new(&combined))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn create_explorer_entry(
+    root: &str,
+    parent_path: &str,
+    name: &str,
+    kind: EntryKind,
+) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(INVALID_NAME.to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(NAME_SEPARATORS.to_string());
+    }
+    let parent = resolve_scoped_path(root, parent_path, None)?;
+    let metadata = std::fs::metadata(&parent.resolved_path)
+        .map_err(|error| node_error("stat", &parent.resolved_path, &error))?;
+    if !metadata.is_dir() {
+        return Err(PARENT_NOT_A_DIRECTORY.to_string());
+    }
+    let target = parent.resolved_path.join(trimmed);
+    let creation = match kind {
+        EntryKind::Directory => std::fs::create_dir(&target),
+        EntryKind::File => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o644);
+            }
+            options.open(&target).map(|_file| ())
+        }
+    };
+    if let Err(error) = creation {
+        if is_entry_exists_error(&error) {
+            return Err(format!("\"{trimmed}\" already exists"));
+        }
+        let operation = match kind {
+            EntryKind::Directory => "mkdir",
+            EntryKind::File => "open",
+        };
+        return Err(node_error(operation, &target, &error));
+    }
+    Ok(normalize_relative_path(
+        &expand_user_path(root),
+        &parent.requested_path.join(trimmed),
+    ))
+}
+
+fn write_error_result(error: impl Into<String>) -> Value {
+    json!({"status": "error", "error": error.into()})
+}
+
+fn conflict_missing(cwd: &str, path: &str) -> Value {
+    json!({
+        "status": "conflict",
+        "version": {"status": "missing", "cwd": cwd, "path": path},
+    })
+}
+
+fn conflict_ready(cwd: &str, path: &str, stamp: &Stamp) -> Value {
+    json!({
+        "status": "conflict",
+        "version": {
+            "status": "ready",
+            "cwd": cwd,
+            "path": path,
+            "size": stamp.size,
+            "modifiedAt": stamp.modified_at,
+            "revision": stamp.revision,
+        },
+    })
+}
+
+fn matches_expected_revision(
+    stamp: &Stamp,
+    expected_modified_at: &str,
+    expected_revision: Option<&str>,
+) -> bool {
+    match expected_revision {
+        Some(revision) => stamp.revision == revision,
+        None => stamp.modified_at == expected_modified_at,
+    }
+}
+
+fn decode_write_content(content: &str, encoding: WriteContentEncoding) -> Result<Vec<u8>, String> {
+    match encoding {
+        WriteContentEncoding::Utf8 => Ok(content.as_bytes().to_vec()),
+        WriteContentEncoding::Base64 => {
+            // Node's base64 decoder ignores characters outside the alphabet and
+            // accepts missing padding, so mirror that instead of rejecting.
+            let mut cleaned = Vec::with_capacity(content.len());
+            for byte in content.bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => cleaned.push(byte),
+                    b'-' => cleaned.push(b'+'),
+                    b'_' => cleaned.push(b'/'),
+                    b'=' => break,
+                    _ => {}
+                }
+            }
+            if cleaned.len() % 4 == 1 {
+                cleaned.pop();
+            }
+            STANDARD_NO_PAD
+                .decode(&cleaned)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn is_missing_error_message(error: &str) -> bool {
+    error.starts_with("ENOENT:") || error.starts_with("ENOTDIR:") || error.starts_with("ELOOP:")
+}
+
+fn file_mode(metadata: &Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0o600
+    }
+}
+
+fn write_explorer_file(
+    root: &str,
+    relative_path: &str,
+    content: &str,
+    encoding: WriteContentEncoding,
+    expected_modified_at: &str,
+    expected_revision: Option<&str>,
+) -> Value {
+    let encoded = match decode_write_content(content, encoding) {
+        Ok(bytes) => bytes,
+        Err(error) => return write_error_result(error),
+    };
+    if encoded.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+        return write_error_result(FILE_TOO_LARGE_TO_EDIT);
+    }
+
+    let cwd_abs = expand_user_path(root);
+    let cwd = cwd_abs.to_string_lossy().into_owned();
+    let scoped = match resolve_scoped_path(root, relative_path, None) {
+        Ok(scoped) => scoped,
+        Err(error) => {
+            if is_missing_error_message(&error) {
+                return conflict_missing(&cwd, relative_path);
+            }
+            return write_error_result(error);
+        }
+    };
+    let mut handle = match open_for_read(&scoped.resolved_path) {
+        Ok(handle) => handle,
+        Err(error) => {
+            if is_missing_error_message(&error) {
+                return conflict_missing(&cwd, relative_path);
+            }
+            return write_error_result(error);
+        }
+    };
+    let metadata = match handle.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let message = node_error("fstat", &scoped.resolved_path, &error);
+            if is_missing_error_message(&message) {
+                return conflict_missing(&cwd, relative_path);
+            }
+            return write_error_result(message);
+        }
+    };
+    if !metadata.is_file() {
+        return write_error_result(NOT_A_FILE);
+    }
+    let current_stamp = metadata_stamp(&metadata);
+    if current_stamp.size > MAX_EDITABLE_FILE_BYTES {
+        return write_error_result(FILE_TOO_LARGE_TO_EDIT);
+    }
+    if encoding == WriteContentEncoding::Utf8 {
+        let mut existing = Vec::new();
+        if let Err(error) = handle.read_to_end(&mut existing) {
+            let message = node_error("read", &scoped.resolved_path, &error);
+            if is_missing_error_message(&message) {
+                return conflict_missing(&cwd, relative_path);
+            }
+            return write_error_result(message);
+        }
+        if is_likely_binary(&existing) || !is_valid_utf8(&existing) {
+            return write_error_result(BINARY_CANNOT_BE_EDITED);
+        }
+    }
+    let mode = file_mode(&metadata);
+    drop(handle);
+
+    let normalized_path = normalize_relative_path(&cwd_abs, &scoped.requested_path);
+    let expected_revision = expected_revision.filter(|value| !value.is_empty());
+    if !matches_expected_revision(&current_stamp, expected_modified_at, expected_revision) {
+        return conflict_ready(&cwd, &normalized_path, &current_stamp);
+    }
+
+    let Some(parent) = scoped.resolved_path.parent() else {
+        return write_error_result(format!(
+            "ENOENT: no such file or directory, open '{}'",
+            scoped.resolved_path.display()
+        ));
+    };
+    let temporary_path = parent.join(format!(".paseo-{}.tmp", uuid::Uuid::new_v4()));
+    let temporary_result = (|| -> Result<(), std::io::Error> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut temporary = options.open(&temporary_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+        temporary.write_all(&encoded)?;
+        temporary.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = temporary_result {
+        let _ = std::fs::remove_file(&temporary_path);
+        return write_error_result(node_error("write", &temporary_path, &error));
+    }
+
+    let latest_metadata = match std::fs::metadata(&scoped.resolved_path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary_path);
+            return write_error_result(node_error("stat", &scoped.resolved_path, &error));
+        }
+    };
+    let latest_stamp = metadata_stamp(&latest_metadata);
+    if !matches_expected_revision(&latest_stamp, expected_modified_at, expected_revision) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return conflict_ready(&cwd, &normalized_path, &latest_stamp);
+    }
+    if let Err(error) = std::fs::rename(&temporary_path, &scoped.resolved_path) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return write_error_result(node_error("rename", &temporary_path, &error));
+    }
+    let final_metadata = match std::fs::metadata(&scoped.resolved_path) {
+        Ok(metadata) => metadata,
+        Err(error) => return write_error_result(node_error("stat", &scoped.resolved_path, &error)),
+    };
+    let final_stamp = metadata_stamp(&final_metadata);
+    json!({
+        "status": "written",
+        "modifiedAt": final_stamp.modified_at,
+        "size": final_stamp.size,
+        "revision": final_stamp.revision,
+    })
 }
 
 fn explorer_file_version(root: &str, relative_path: &str) -> Result<FileVersion, String> {
@@ -1168,6 +1570,16 @@ fn is_permission_error(error: &std::io::Error) -> bool {
 #[cfg(not(unix))]
 fn is_permission_error(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(unix)]
+fn is_entry_exists_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == libc::EEXIST)
+}
+
+#[cfg(not(unix))]
+fn is_entry_exists_error(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::AlreadyExists)
 }
 
 #[cfg(test)]

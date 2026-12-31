@@ -111,15 +111,16 @@ async fn send_chunk(ws: &mut Ws, kind: u8, flags: u8, payload: &[u8]) {
 }
 
 #[tokio::test]
-async fn server_info_advertises_binary_chunking_and_not_file_editing() {
+async fn server_info_advertises_binary_chunking_and_file_editing() {
     let running = start_daemon().await;
     let (ws, info) = admitted_with_caps(&running, None).await;
     assert_eq!(info["message"]["type"], "status");
     let payload = &info["message"]["payload"];
     assert_eq!(payload["status"], "server_info");
     assert_eq!(payload["features"]["binaryChunkingV1"], true);
-    assert!(payload["features"].get("fsEntryOps").is_none());
-    assert!(payload["features"].get("workspaceFileEditing").is_none());
+    assert_eq!(payload["features"]["fsEntryOps"], true);
+    assert_eq!(payload["features"]["workspaceFileEditing"], true);
+    assert_eq!(payload["features"]["fileByteWrites"], true);
     drop(ws);
     running.shutdown().await;
 }

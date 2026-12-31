@@ -157,6 +157,8 @@ pub struct Subscriptions {
     /// The socket's outbound queue, for what sends its own frames
     /// (terminal streams). None outside a real connection.
     pub frames: Option<crate::connection::Frames>,
+    /// Pending inbound uploads, scoped to this socket.
+    pub uploads: crate::file_upload::Uploads,
     /// The client reads `provider_switch` timeline items
     /// (`timeline_provider_switches`); one that does not gets none live
     /// (Paseo's `supportsTimelineItem`, `session.ts:1686-1693` at v0.19.1).
