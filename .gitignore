@@ -4,3 +4,5 @@ tools/protocol-gen/node_modules/
 .cargo/
 .DS_Store
 .worktrees/
+
+.scratch/
