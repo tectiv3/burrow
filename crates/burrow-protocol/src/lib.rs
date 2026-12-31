@@ -24,6 +24,8 @@ pub mod codes;
 pub mod daemon_status;
 pub mod directory;
 pub mod envelope;
+pub mod file_transfer;
+pub mod frame_transport;
 pub mod hello;
 pub mod labels;
 pub mod metrics;

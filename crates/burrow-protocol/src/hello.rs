@@ -157,6 +157,9 @@ pub mod capability {
     /// Paseo 0.21: the client knows the workspace status `waiting`. One that
     /// does not drops a workspace sent with it, so it is sent `running`.
     pub const WORKSPACE_WAITING_STATUS: &str = "workspace_waiting_status";
+    /// The client reassembles `0x31` chunked frames, and the daemon may send
+    /// logical messages above the direct frame budget as chunks.
+    pub const BINARY_CHUNKING_V1: &str = "binary_chunking_v1";
 }
 
 #[cfg(test)]

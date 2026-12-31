@@ -11,6 +11,8 @@ pub mod close {
     pub const INVALID_PLUGIN_CLIENT_ID: (u16, &str) = (4002, "Invalid plugin clientId");
     pub const UNEXPECTED_HELLO: (u16, &str) = (4002, "Unexpected hello");
     pub const INCOMPATIBLE_PROTOCOL: (u16, &str) = (4003, "Incompatible protocol version");
+    pub const INVALID_FRAME_TRANSPORT: (u16, &str) = (1002, "Invalid frame transport");
+    pub const MESSAGE_TOO_BIG: (u16, &str) = (1009, "Max payload size exceeded");
     pub const PASSWORD_REQUIRED: (u16, &str) = (4401, "Password required");
     pub const INCORRECT_PASSWORD: (u16, &str) = (4401, "Incorrect password");
 }

@@ -1,8 +1,8 @@
 //! One client socket: hello, dispatch, subscriptions, lease, backpressure.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use burrow_protocol::access::AccessMode;
@@ -10,6 +10,10 @@ use burrow_protocol::codes::{OUTBOUND_HIGH_WATER_BYTES, close};
 use burrow_protocol::envelope::{
     HELLO_PROOF, HelloProof, Inbound, InboundError, RejectReason, hello_challenge,
     hello_rejected_with, parse_inbound, pong, status_error,
+};
+use burrow_protocol::file_transfer;
+use burrow_protocol::frame_transport::{
+    DIRECT_WEBSOCKET_FRAME_BYTES, FrameTransport, TransportFrame,
 };
 use burrow_protocol::hello::{ClientType, Hello, capability};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -50,6 +54,114 @@ enum Out {
     Close(u16, String),
 }
 
+/// The outbound queue shared by the connection and tasks that send their own
+/// frames. Chunked sequences are enqueued under one lock so another sender
+/// never interleaves between a logical message's chunks.
+#[derive(Clone)]
+struct RawSender {
+    tx: mpsc::UnboundedSender<Out>,
+    queued: Arc<AtomicUsize>,
+    chunking: Arc<AtomicBool>,
+    send_lock: Arc<Mutex<()>>,
+}
+
+impl RawSender {
+    fn new(tx: mpsc::UnboundedSender<Out>, queued: Arc<AtomicUsize>) -> Self {
+        Self {
+            tx,
+            queued,
+            chunking: Arc::new(AtomicBool::new(false)),
+            send_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn set_chunking(&self, enabled: bool) {
+        self.chunking.store(enabled, Ordering::Release);
+    }
+
+    fn chunking(&self) -> bool {
+        self.chunking.load(Ordering::Acquire)
+    }
+
+    fn push(&self, out: Out) -> bool {
+        let len = match &out {
+            Out::Text(text) => text.len(),
+            Out::Binary(bytes) => bytes.len(),
+            Out::Close(..) => 0,
+        };
+        if len > 0 {
+            self.queued.fetch_add(len, Ordering::AcqRel);
+        }
+        if self.tx.send(out).is_err() {
+            if len > 0 {
+                self.queued.fetch_sub(len, Ordering::AcqRel);
+            }
+            return false;
+        }
+        true
+    }
+
+    fn enqueue_text(&self, text: String, enforce_limit: bool) -> bool {
+        let _guard = self.send_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if enforce_limit
+            && self
+                .queued
+                .load(Ordering::Acquire)
+                .saturating_add(text.len())
+                > OUTBOUND_HIGH_WATER_BYTES
+        {
+            return false;
+        }
+        if !self.chunking() {
+            return self.push(Out::Text(text));
+        }
+        let transport = FrameTransport::new(true);
+        match transport.encode_outbound(TransportFrame::Text(text), DIRECT_WEBSOCKET_FRAME_BYTES) {
+            Ok(frames) => frames.into_iter().all(|frame| match frame {
+                TransportFrame::Text(text) => self.push(Out::Text(text)),
+                TransportFrame::Binary(bytes) => self.push(Out::Binary(bytes)),
+            }),
+            Err(err) => {
+                warn!(%err, "outbound text frame dropped");
+                false
+            }
+        }
+    }
+
+    fn enqueue_binary(&self, bytes: Vec<u8>, enforce_limit: bool) -> bool {
+        let _guard = self.send_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if enforce_limit
+            && self
+                .queued
+                .load(Ordering::Acquire)
+                .saturating_add(bytes.len())
+                > OUTBOUND_HIGH_WATER_BYTES
+        {
+            return false;
+        }
+        if !self.chunking() {
+            return self.push(Out::Binary(bytes));
+        }
+        let transport = FrameTransport::new(true);
+        match transport.encode_outbound(TransportFrame::Binary(bytes), DIRECT_WEBSOCKET_FRAME_BYTES)
+        {
+            Ok(frames) => frames.into_iter().all(|frame| match frame {
+                TransportFrame::Text(text) => self.push(Out::Text(text)),
+                TransportFrame::Binary(bytes) => self.push(Out::Binary(bytes)),
+            }),
+            Err(err) => {
+                warn!(%err, "outbound binary frame dropped");
+                false
+            }
+        }
+    }
+
+    fn send_close(&self, code: u16, reason: String) {
+        let _guard = self.send_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.tx.send(Out::Close(code, reason));
+    }
+}
+
 /// Another way onto a connection's outbound queue, in order with its
 /// replies: for terminal streams, which send their own frames, binary ones
 /// too, from their tasks. Bytes count toward the queue as the session's own
@@ -57,8 +169,7 @@ enum Out {
 /// back to a snapshot rather than overflow the socket.
 #[derive(Clone)]
 pub struct Frames {
-    tx: mpsc::UnboundedSender<Out>,
-    queued: Arc<AtomicUsize>,
+    raw: RawSender,
 }
 
 impl std::fmt::Debug for Frames {
@@ -71,32 +182,28 @@ impl std::fmt::Debug for Frames {
 
 impl Frames {
     pub fn text(&self, frame: &Value) {
-        let text = frame.to_string();
-        self.queued.fetch_add(text.len(), Ordering::AcqRel);
-        let _ = self.tx.send(Out::Text(text));
+        let _ = self.raw.enqueue_text(frame.to_string(), false);
     }
 
     pub fn binary(&self, bytes: Vec<u8>) {
-        self.queued.fetch_add(bytes.len(), Ordering::AcqRel);
-        let _ = self.tx.send(Out::Binary(bytes));
+        let _ = self.raw.enqueue_binary(bytes, false);
     }
 
     /// Bytes queued and not yet written.
     pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::Acquire)
+        self.raw.queued.load(Ordering::Acquire)
     }
 
     /// Whether the socket is gone.
     pub fn closed(&self) -> bool {
-        self.tx.is_closed()
+        self.raw.tx.is_closed()
     }
 }
 
 /// The socket's outbound queue. Bytes count from enqueue until the frame is
 /// written, which stands in for Node's `bufferedAmount`.
 struct Outbox {
-    tx: mpsc::UnboundedSender<Out>,
-    queued: Arc<AtomicUsize>,
+    raw: RawSender,
     overflowed: bool,
     /// The client knows the workspace status `waiting`.
     waiting_status: bool,
@@ -137,13 +244,17 @@ impl Outbox {
             .then(|| waiting_as_running(frame))
             .flatten();
         let text = older.as_ref().unwrap_or(frame).to_string();
-        let len = text.len();
-        if self.queued.load(Ordering::Acquire) + len > OUTBOUND_HIGH_WATER_BYTES {
+        if !self.raw.enqueue_text(text, true) {
             self.overflowed = true;
-            return;
         }
-        self.queued.fetch_add(len, Ordering::AcqRel);
-        let _ = self.tx.send(Out::Text(text));
+    }
+
+    fn set_chunking(&self, enabled: bool) {
+        self.raw.set_chunking(enabled);
+    }
+
+    fn close(&self, code: u16, reason: String) {
+        self.raw.send_close(code, reason);
     }
 }
 
@@ -211,8 +322,7 @@ pub async fn run(
     let (tx, rx) = mpsc::unbounded_channel();
     let writer = spawn_writer(sink, rx, queued.clone());
     let mut out = Outbox {
-        tx,
-        queued,
+        raw: RawSender::new(tx, queued),
         overflowed: false,
         waiting_status: false,
     };
@@ -290,6 +400,7 @@ pub async fn run(
             };
             let end = if admission_is_live(&daemon, &admission) {
                 out.send(&daemon.server_info_for(&admission).frame());
+                out.set_chunking(hello.has(capability::BINARY_CHUNKING_V1));
                 session(
                     &daemon,
                     &mut stream,
@@ -316,13 +427,13 @@ pub async fn run(
     match end {
         End::Close((code, reason)) => {
             debug!(%peer, code, reason, "closing");
-            let _ = out.tx.send(Out::Close(code, reason.to_string()));
+            out.close(code, reason.to_string());
             drop(out);
             let _ = timeout(std::time::Duration::from_secs(2), writer).await;
         }
         End::CloseWith(code, reason) => {
             debug!(%peer, code, reason, "closing");
-            let _ = out.tx.send(Out::Close(code, reason));
+            out.close(code, reason);
             drop(out);
             let _ = timeout(std::time::Duration::from_secs(2), writer).await;
         }
@@ -348,6 +459,24 @@ enum FrameRead {
     Binary,
     Closed,
     Timeout,
+    TooLarge,
+}
+
+fn is_message_too_long(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Capacity(
+            tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong { .. }
+        )
+    )
+}
+
+fn close_for_ws_read_error(err: &tokio_tungstenite::tungstenite::Error) -> End {
+    if is_message_too_long(err) {
+        End::Close(close::MESSAGE_TOO_BIG)
+    } else {
+        End::Gone
+    }
 }
 
 async fn read_frame(stream: &mut SplitStream<Socket>, deadline: Instant) -> FrameRead {
@@ -357,7 +486,9 @@ async fn read_frame(stream: &mut SplitStream<Socket>, deadline: Instant) -> Fram
             _ = sleep_until(deadline) => return FrameRead::Timeout,
         };
         match frame {
-            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return FrameRead::Closed,
+            None | Some(Ok(Message::Close(_))) => return FrameRead::Closed,
+            Some(Err(err)) if is_message_too_long(&err) => return FrameRead::TooLarge,
+            Some(Err(_)) => return FrameRead::Closed,
             Some(Ok(Message::Text(text))) => return FrameRead::Text(text.to_string()),
             Some(Ok(Message::Binary(_))) => return FrameRead::Binary,
             Some(Ok(_)) => continue, // control frames
@@ -452,6 +583,7 @@ async fn await_hello(
             FrameRead::Binary => return Err(End::Close(close::MESSAGE_BEFORE_HELLO)),
             FrameRead::Closed => return Err(End::Gone),
             FrameRead::Timeout => return Err(End::Close(close::HELLO_TIMEOUT)),
+            FrameRead::TooLarge => return Err(End::Close(close::MESSAGE_TOO_BIG)),
         }
     };
     // An `auth` of another shape fails Paseo's hello schema.
@@ -535,6 +667,7 @@ async fn await_hello(
                         Some("Device challenge expired"),
                     ));
                 }
+                FrameRead::TooLarge => return Err(End::Close(close::MESSAGE_TOO_BIG)),
             }
         };
         let proof = match HelloProof::from_frame(proof_value) {
@@ -897,9 +1030,9 @@ async fn session(
     let mut subs = Subscriptions::for_client(shape.compact_provider_snapshots);
     subs.provider_switches = shape.provider_switches;
     subs.frames = Some(Frames {
-        tx: out.tx.clone(),
-        queued: out.queued.clone(),
+        raw: out.raw.clone(),
     });
+    let mut transport = FrameTransport::new(out.raw.chunking());
     // However the session ends, notifications forget this client.
     let _gone = Gone(daemon, subs.connection());
 
@@ -919,15 +1052,30 @@ async fn session(
             biased;
             frame = stream.next() => {
                 let frame = match frame {
-                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return End::Gone,
+                    None | Some(Ok(Message::Close(_))) => return End::Gone,
+                    Some(Err(err)) => return close_for_ws_read_error(&err),
                     Some(Ok(frame)) => frame,
                 };
-                let data_frame = matches!(frame, Message::Text(_) | Message::Binary(_));
-                if data_frame && let Some(last) = lease.as_mut() {
+                let physical = match frame {
+                    Message::Text(text) => TransportFrame::Text(text.to_string()),
+                    Message::Binary(bytes) => TransportFrame::Binary(bytes.to_vec()),
+                    // tungstenite answers protocol pings itself. They do not
+                    // renew the lease, as in Paseo.
+                    _ => continue,
+                };
+                if let Some(last) = lease.as_mut() {
                     *last = Instant::now();
                 }
-                match frame {
-                    Message::Text(text) => match parse_inbound(text.as_str()) {
+                let delivered = match transport.receive(physical) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        debug!(%err, "invalid frame transport");
+                        return End::Close(close::INVALID_FRAME_TRANSPORT);
+                    }
+                };
+                match delivered {
+                    TransportFrame::Text(text) => match parse_inbound(text.as_str()) {
                         Ok(Inbound::Session(message)) => {
                             for frame in
                                 handlers::handle(daemon, &mut subs, shape, caller, &late, message)
@@ -943,17 +1091,39 @@ async fn session(
                         Ok(Inbound::RecordingState(_)) => {}
                         Err(err) => out.send(&status_error(&format!("Invalid message: {err}"))),
                     },
-                    // Terminal input (0x02) and resize (0x03), on a slot this
-                    // socket holds. Anything else is an error.
-                    Message::Binary(bytes) if matches!(bytes.first(), Some(0x02 | 0x03)) => {
+                    TransportFrame::Binary(bytes)
+                        if matches!(bytes.first(), Some(0x02 | 0x03)) =>
+                    {
+                        // Terminal input (0x02) and resize (0x03), on a slot
+                        // this socket holds.
                         daemon.terminals.binary(subs.connection(), &bytes);
                     }
-                    Message::Binary(_) => {
+                    TransportFrame::Binary(bytes)
+                        if matches!(
+                            bytes.first().copied(),
+                            Some(
+                                file_transfer::OPCODE_FILE_BEGIN
+                                    | file_transfer::OPCODE_FILE_CHUNK
+                                    | file_transfer::OPCODE_FILE_END
+                            )
+                        ) =>
+                    {
+                        // Malformed file-transfer frames decode to None and
+                        // are dropped, not turned into a protocol close or a
+                        // binary error frame. P0.3 connects valid frames to
+                        // its pending upload store.
+                        match file_transfer::decode_file_transfer_frame(&bytes) {
+                            Some(frame) => debug!(
+                                request_id = frame.request_id(),
+                                opcode = frame.opcode(),
+                                "file transfer frame ignored without a pending upload"
+                            ),
+                            None => debug!("malformed file transfer frame dropped"),
+                        }
+                    }
+                    TransportFrame::Binary(_) => {
                         out.send(&status_error("Invalid message: unknown binary frame"));
                     }
-                    // tungstenite answers protocol pings itself. They do not
-                    // renew the lease, as in Paseo.
-                    _ => {}
                 }
             }
             change = changes.recv() => match change {
@@ -982,8 +1152,26 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
-    use super::waiting_as_running;
+    use super::{End, close_for_ws_read_error, waiting_as_running};
     use serde_json::json;
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::error::CapacityError;
+
+    #[test]
+    fn oversized_websocket_messages_map_to_1009() {
+        let oversized = Error::Capacity(CapacityError::MessageTooLong {
+            size: 1,
+            max_size: 0,
+        });
+        match close_for_ws_read_error(&oversized) {
+            End::Close(close) => assert_eq!(close, (1009, "Max payload size exceeded")),
+            other => panic!("unexpected end: {}", matches!(other, End::Gone)),
+        }
+        assert!(matches!(
+            close_for_ws_read_error(&Error::Capacity(CapacityError::TooManyHeaders)),
+            End::Gone
+        ));
+    }
 
     #[test]
     fn a_waiting_workspace_is_running_to_a_client_that_does_not_know_waiting() {

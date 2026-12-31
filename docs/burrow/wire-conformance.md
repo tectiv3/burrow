@@ -104,3 +104,11 @@ All return `rpc_error` with `code: "unknown_schema"`, message `Unknown request, 
 ## Cleanup verified
 
 `pgrep -fl 'burrow|vitest'` empty; temp `paseo-home-*`/`paseo-work-*` dirs from this run removed.
+
+## P0.1 binary frame transport delta (uncommitted)
+
+- `server_info.features.binaryChunkingV1: true` is advertised now; `fsEntryOps` and `workspaceFileEditing` remain absent until P0.2/P0.3.
+- `0x31` receive/validation (no frame codecs; ENCODED rejected with 1002) and outbound chunking above the 512 KiB direct frame budget are implemented and gated on hello capability `binary_chunking_v1`.
+- Reran `src/server/websocket-server.file-transfer.e2e.test.ts -t "malformed chunk metadata"`: 1 passed (2 skipped). The other file-transfer cases still need P0.2's binary `file_explorer_request` streaming and P0.3's upload store.
+- Reran `src/server/daemon-e2e/oversized-message.e2e.test.ts`: 1 passed (oversized creation rejected with connection kept up), 2 failed outside P0.1 — `fails the send` needs the unavailable `claude` provider; large-response progress still lacks `checkout.diff.get.request`.
+- `frame-compression.e2e.test.ts` deflate-raw cases remain explicitly out of scope; only unencoded chunking exists.

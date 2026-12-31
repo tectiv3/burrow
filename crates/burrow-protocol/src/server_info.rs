@@ -46,6 +46,9 @@ pub mod feature {
     pub const PROJECT_CREATE_DIRECTORY: &str = "projectCreateDirectory";
     /// `project.remove.request` (Paseo since 0.1.97).
     pub const PROJECT_REMOVE: &str = "projectRemove";
+    /// `0x31` chunked framing in both directions, negotiated by hello
+    /// capability `binary_chunking_v1`.
+    pub const BINARY_CHUNKING_V1: &str = "binaryChunkingV1";
     /// Workspaces are identified by id, several to a directory:
     /// `workspace.create.request` always makes a new one.
     pub const WORKSPACE_MULTIPLICITY: &str = "workspaceMultiplicity";
@@ -193,6 +196,7 @@ pub const P0_FEATURES: &[&str] = &[
     feature::STABLE_PROJECT_IDENTITY,
     feature::PROJECT_CREATE_DIRECTORY,
     feature::PROJECT_REMOVE,
+    feature::BINARY_CHUNKING_V1,
     feature::WORKSPACE_MULTIPLICITY,
     feature::AGENT_MESSAGE_PROVENANCE,
     feature::WORKSPACE_SORT_TIMES,
@@ -384,6 +388,19 @@ mod tests {
         assert_eq!(payload["features"]["projectAdd"], true);
         assert_eq!(payload["features"]["stableProjectIdentity"], true);
         assert_eq!(payload["features"]["projectRemove"], true);
+        assert_eq!(payload["features"]["binaryChunkingV1"], true);
+        assert!(
+            !payload["features"]
+                .as_object()
+                .unwrap()
+                .contains_key("fsEntryOps")
+        );
+        assert!(
+            !payload["features"]
+                .as_object()
+                .unwrap()
+                .contains_key("workspaceFileEditing")
+        );
         assert_eq!(payload["features"]["agentMessageProvenance"], true);
         assert_eq!(payload["features"]["daemonStatusRpc"], true);
         assert_eq!(payload["features"]["agentThinkingUpdate"], true);

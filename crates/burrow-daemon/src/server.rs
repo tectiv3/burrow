@@ -3,11 +3,13 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use burrow_protocol::frame_transport::MAX_WEBSOCKET_MESSAGE_BYTES;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 
 use crate::daemon::{Config, Daemon};
@@ -201,7 +203,10 @@ async fn upgrade(
             header = said;
             Ok(response)
         };
-        tokio_tungstenite::accept_hdr_async(conn, check).await
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        tokio_tungstenite::accept_hdr_async_with_config(conn, check, Some(ws_config)).await
     };
     let upgraded = tokio::select! {
         res = tokio::time::timeout(
