@@ -949,6 +949,7 @@ async fn to_new_agent(
         initial_prompt: Some(schedule.prompt.clone()),
         client_message_id: None,
         images: Vec::new(),
+        attachments: Vec::new(),
         system_prompt: config
             .get("systemPrompt")
             .and_then(Value::as_str)

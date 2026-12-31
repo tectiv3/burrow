@@ -5,9 +5,9 @@
 //! no client but the sender ever sees them. Burrow keeps each image as a
 //! file in `<home>/attachments` (a temporary directory without a home),
 //! named by a hash of its bytes, lists them in the `user_message` as
-//! `images: [{path, mimeType}]`, and serves them back through
-//! `file_explorer_request`, as Paseo serves the image files its agents save.
-//! Nothing else is served from there.
+//! Paseo's `UploadedImage` (`{id, fileName, mimeType, size, path}`), and
+//! serves them back through `file_explorer_request`, as Paseo serves the
+//! image files its agents save. Nothing else is served from there.
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +24,12 @@ const OUTSIDE: &str = "Access outside of workspace is not allowed";
 
 pub struct Attachments {
     dir: PathBuf,
-    /// Where a client's uploaded files are (Paseo's `<home>/uploads`).
+    /// Burrow's legacy uploads location (`<home>/uploads`), kept for
+    /// existing state and tests.
     uploads: PathBuf,
+    /// Paseo's uploads directory (`<paseoHome>/uploads`) where
+    /// `file.upload.request` stores files.
+    paseo_uploads: Option<PathBuf>,
 }
 
 /// The largest uploaded image a prompt takes (`MAX_UPLOADED_IMAGE_BYTES`,
@@ -46,7 +50,47 @@ impl Attachments {
                 (dir, temp.join(format!("burrow-uploads-{server_id}")))
             }
         };
-        Self { dir, uploads }
+        Self {
+            dir,
+            uploads,
+            paseo_uploads: None,
+        }
+    }
+
+    pub fn with_paseo_home(mut self, paseo_home: &Path) -> Self {
+        self.paseo_uploads = Some(paseo_home.join("uploads"));
+        self
+    }
+
+    pub fn uploads(&self) -> &Path {
+        self.paseo_uploads.as_deref().unwrap_or(&self.uploads)
+    }
+
+    /// The uploads roots that exist, canonicalized.
+    fn upload_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for candidate in self
+            .paseo_uploads
+            .iter()
+            .chain(std::iter::once(&self.uploads))
+        {
+            if let Ok(root) = candidate.canonicalize()
+                && !roots.contains(&root)
+            {
+                roots.push(root);
+            }
+        }
+        roots
+    }
+
+    fn image_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.upload_roots();
+        if let Ok(dir) = self.dir.canonicalize()
+            && !roots.contains(&dir)
+        {
+            roots.push(dir);
+        }
+        roots
     }
 
     /// Keeps a prompt's images and returns the `user_message`'s `images`.
@@ -83,24 +127,69 @@ impl Attachments {
         Ok(kept)
     }
 
+    /// Keeps a prompt's inline images as kept files and returns Paseo's
+    /// `UploadedImage` metadata for each. With `strict`, a write failure is
+    /// an error; otherwise it is logged and skipped.
+    pub fn keep_prompt(&self, images: &[Image], strict: bool) -> Result<Vec<Value>, String> {
+        let mut kept = Vec::new();
+        for image in images {
+            let Some(extension) = extension(&image.mime_type) else {
+                continue;
+            };
+            let Ok(bytes) = STANDARD.decode(image.data.trim()) else {
+                continue;
+            };
+            let path = match self.keep_bytes(&bytes, extension) {
+                Ok(path) => std::path::absolute(&path).unwrap_or(path),
+                Err(error) if strict => return Err(error),
+                Err(error) => {
+                    warn!(%error, "a prompt image was not kept");
+                    continue;
+                }
+            };
+            kept.push(json!({
+                "id": format!("upload_{}", uuid::Uuid::new_v4()),
+                "fileName": paseo_image_file_name(&image.mime_type),
+                "mimeType": image.mime_type,
+                "size": bytes.len(),
+                "path": path.to_string_lossy(),
+            }));
+        }
+        Ok(kept)
+    }
+
     /// The image an `uploaded_file` attachment with the role `image` names,
     /// read as Paseo reads one (`readUploadedImageFile`, `file-upload/
     /// index.ts:25-76` at v0.19.1): a regular file inside the uploads, of
     /// at most 50 MB, in Paseo's words when it is not.
     pub fn uploaded(&self, attachment: &Value) -> Result<Image, String> {
+        self.uploaded_image(attachment).map(|(image, _)| image)
+    }
+
+    /// [`uploaded`](Self::uploaded), with the `UploadedImage` metadata Paseo
+    /// records on the user message.
+    pub fn uploaded_image(&self, attachment: &Value) -> Result<(Image, Value), String> {
         const OUTSIDE_UPLOADS: &str = "Uploaded image path is outside the uploads directory.";
-        let root = self.uploads.canonicalize().map_err(|_| OUTSIDE_UPLOADS)?;
+        let roots = self.upload_roots();
+        if roots.is_empty() {
+            return Err(OUTSIDE_UPLOADS.into());
+        }
         let path = attachment["path"].as_str().unwrap_or_default().trim();
         if path.is_empty() {
             return Err(OUTSIDE_UPLOADS.into());
         }
         let name = attachment["fileName"].as_str().unwrap_or_default();
         let missing = |error: std::io::Error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!("Uploaded image not found: {name}"),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                format!("Uploaded image not found: {name}")
+            }
             _ => error.to_string(),
         };
         let file = Path::new(path).canonicalize().map_err(missing)?;
-        if file == root || !file.starts_with(&root) {
+        let inside = roots
+            .iter()
+            .any(|root| file != *root && file.starts_with(root));
+        if !inside {
             return Err(OUTSIDE_UPLOADS.into());
         }
         let metadata = std::fs::metadata(&file).map_err(|e| e.to_string())?;
@@ -116,23 +205,36 @@ impl Attachments {
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
         let named = attachment["mimeType"].as_str().unwrap_or_default();
         let mime_type = sniff(&bytes).unwrap_or(named).to_string();
-        Ok(Image {
-            data: STANDARD.encode(bytes),
-            mime_type,
-        })
+        let metadata = json!({
+            "id": attachment["id"].as_str().unwrap_or_default(),
+            "fileName": name,
+            "mimeType": mime_type,
+            "size": bytes.len(),
+            "path": file.to_string_lossy(),
+        });
+        Ok((
+            Image {
+                data: STANDARD.encode(bytes),
+                mime_type,
+            },
+            metadata,
+        ))
     }
 
     /// The images `kept` names (`[{path, mimeType}]`, as [`keep`](Self::keep)
     /// returns them), read back: for a saved message restored after a
     /// restart. One that is gone, or not in the attachments, is left out.
     pub fn images(&self, kept: &[Value]) -> Vec<Image> {
-        let dir = self.dir.canonicalize().ok();
+        let roots = self.image_roots();
         kept.iter()
             .filter_map(|image| {
                 let path = image["path"].as_str()?;
                 let mime_type = image["mimeType"].as_str()?.to_string();
                 let file = Path::new(path).canonicalize().ok()?;
-                if file.parent() != dir.as_deref() {
+                if !roots
+                    .iter()
+                    .any(|root| file != *root && file.starts_with(root))
+                {
                     warn!(path, "a saved message's image is not among the attachments");
                     return None;
                 }
@@ -273,6 +375,20 @@ const TYPES: &[(&str, &str)] = &[
     ("avif", "image/avif"),
     ("svg", "image/svg+xml"),
 ];
+
+fn paseo_image_file_name(mime_type: &str) -> String {
+    let subtype: String = mime_type
+        .split_once('/')
+        .map(|(_, subtype)| subtype)
+        .unwrap_or("bin")
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+    format!(
+        "image.{}",
+        if subtype.is_empty() { "bin" } else { &subtype }
+    )
+}
 
 fn extension(mime_type: &str) -> Option<&'static str> {
     let mime_type = match mime_type {

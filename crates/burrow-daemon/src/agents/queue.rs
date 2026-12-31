@@ -37,6 +37,7 @@ pub(super) fn to_saved(waiting: Waiting<'_, Body>) -> QueuedMessage {
         enqueued_at: prompt.body.enqueued_at.clone(),
         text: prompt.body.text.clone(),
         images: prompt.body.kept.clone(),
+        attachments: prompt.body.attachments.clone(),
         sender: match &prompt.from {
             Sender::Person => SavedSender::Person,
             Sender::Agent(agent_id) => SavedSender::Agent {
@@ -105,8 +106,17 @@ fn from_saved(daemon: &Daemon, saved: QueuedMessage) -> Saved<Body> {
         SavedSender::System => Sender::System,
     };
     let images = daemon.attachments.images(&saved.images);
-    let mut body = Body::new(daemon, &from, server.as_deref(), &saved.id, &saved.text);
-    body = body.with_images(&from, images, saved.images);
+    let rendered = crate::prompt_attachments::render_attachments(&saved.attachments);
+    let mut body = Body::new_with_parts(
+        daemon,
+        &from,
+        server.as_deref(),
+        &saved.id,
+        &saved.text,
+        &rendered.before,
+        &rendered.after,
+    );
+    body = body.with_images(images, saved.images, saved.attachments);
     body.enqueued_at = saved.enqueued_at;
     body.fingerprint = (saved.fingerprint.as_deref())
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())

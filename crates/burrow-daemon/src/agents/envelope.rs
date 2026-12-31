@@ -37,9 +37,12 @@ pub(super) struct Body {
     /// What the timeline gets.
     pub(super) user_message: Value,
     pub(super) images: Vec<Image>,
-    /// The images as kept in `<home>/attachments`, `[{path, mimeType}]`:
-    /// what the agent's saved queue names them by.
+    /// The images as kept, `UploadedImageSchema` (`{id, fileName, mimeType,
+    /// size, path}`): what the timeline and saved queue name them by.
     pub(super) kept: Vec<Value>,
+    /// Attachments as sent, with inline images as `uploaded_file` entries:
+    /// what the queue shows and a restart restores.
+    pub(super) attachments: Vec<Value>,
     /// As sent, to name an unnamed agent by.
     pub(super) text: String,
     /// Whether it may name the agent (a user's or agent's prompt may; a
@@ -63,12 +66,28 @@ pub(super) struct Body {
 impl Body {
     /// The body of the prompt `message_id`, with `text` as sent by `from`;
     /// an agent's from the host `server`, when it is not this one.
+    #[cfg(test)]
     pub(super) fn new(
         daemon: &Daemon,
         from: &Sender,
         server: Option<&str>,
         message_id: &str,
         text: &str,
+    ) -> Body {
+        Self::new_with_parts(daemon, from, server, message_id, text, &[], &[])
+    }
+
+    /// [`new`](Self::new) with non-image attachments rendered around the
+    /// user's text, as Paseo's `buildAgentPrompt` places chat history first
+    /// and other attachment text last.
+    pub(super) fn new_with_parts(
+        daemon: &Daemon,
+        from: &Sender,
+        server: Option<&str>,
+        message_id: &str,
+        text: &str,
+        before: &[String],
+        after: &[String],
     ) -> Body {
         // A notice about an agent on another host names that host, and is
         // not titled after an agent of this one with the same id (Codex's
@@ -81,17 +100,28 @@ impl Body {
             Sender::Notice { .. } => server.or(Some(own)),
             _ => None,
         };
+        let combined = if before.is_empty() && after.is_empty() {
+            text.to_string()
+        } else {
+            let mut parts: Vec<&str> = before.iter().map(String::as_str).collect();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+            parts.extend(after.iter().map(String::as_str));
+            parts.join("\n\n")
+        };
         let (prompt, user_message) = match from {
             Sender::Agent(sender) => {
                 let title = server.is_none().then(|| title_of(daemon, sender)).flatten();
-                envelope(sender, server, title, message_id, text, None)
+                envelope(sender, server, title, message_id, &combined, None)
             }
             Sender::Outside(name) => envelope(
                 &format!("{OUTSIDE_PREFIX}{name}"),
                 None,
                 Some(name.to_string()),
                 message_id,
-                text,
+                &combined,
                 None,
             ),
             Sender::Notice {
@@ -102,16 +132,16 @@ impl Body {
                 let title = (title.clone())
                     .map(|title| title.trim().to_string())
                     .filter(|title| !title.is_empty());
-                envelope(child, server, title, message_id, text, Some(event))
+                envelope(child, server, title, message_id, &combined, Some(event))
             }
-            Sender::System => from_system(message_id, text),
+            Sender::System => from_system(message_id, &combined),
             // A person's text goes as typed, unless it holds marker syntax
             // (`prepareAgentMessage`, `envelope.ts:232-251` at v0.19.1).
             Sender::Person => (
                 if reserved(text) {
-                    from_person(message_id, text)
+                    from_person(message_id, &combined)
                 } else {
-                    text.to_string()
+                    combined.clone()
                 },
                 json!({"type": "user_message", "text": text,
                        "messageId": message_id, "clientMessageId": message_id}),
@@ -122,10 +152,11 @@ impl Body {
             // Sharing a prompt with other messages, a person's text needs
             // its own marker to stay a separate row with its own identity
             // (`delivery.ts:299-309` at v0.19.1).
-            shared: matches!(from, Sender::Person).then(|| from_person(message_id, text)),
+            shared: matches!(from, Sender::Person).then(|| from_person(message_id, &combined)),
             user_message,
             images: Vec::new(),
             kept: Vec::new(),
+            attachments: Vec::new(),
             text: text.to_string(),
             names: matches!(from, Sender::Person | Sender::Agent(_) | Sender::Outside(_)),
             enqueued_at: crate::clock::now_iso(),
@@ -135,19 +166,32 @@ impl Body {
         }
     }
 
-    /// Its images, kept as `kept` (`[{path, mimeType}]`): a person's are
-    /// shown in its timeline row, as Burrow keeps them for every client.
+    /// Its images and attachments: kept images go on every `user_message`
+    /// timeline row as Paseo's `UploadedImage` list, and non-image
+    /// attachments alongside them for clients that render files.
     pub(super) fn with_images(
         mut self,
-        from: &Sender,
         images: Vec<Image>,
         kept: Vec<Value>,
+        attachments: Vec<Value>,
     ) -> Body {
         self.images = images;
-        if !kept.is_empty() && matches!(from, Sender::Person) {
+        let is_user_message = self.user_message["type"] == "user_message";
+        if is_user_message && !kept.is_empty() {
             self.user_message["images"] = kept.clone().into();
         }
+        if is_user_message {
+            let non_image: Vec<Value> = attachments
+                .iter()
+                .filter(|attachment| !crate::prompt_attachments::is_uploaded_image(attachment))
+                .cloned()
+                .collect();
+            if !non_image.is_empty() {
+                self.user_message["attachments"] = non_image.into();
+            }
+        }
         self.kept = kept;
+        self.attachments = attachments;
         self
     }
 }
@@ -348,6 +392,7 @@ mod tests {
                     mime_type: "image/png".into(),
                 }],
                 kept: Vec::new(),
+                attachments: Vec::new(),
                 text: prompt.into(),
                 names: true,
                 enqueued_at: String::new(),

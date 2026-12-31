@@ -95,34 +95,23 @@ pub(crate) fn images(images: Option<Vec<ImagePayload>>) -> Vec<Image> {
         .collect()
 }
 
-/// Inline images first, then uploaded images from `attachments`
-/// (`resolveAgentPrompt`, `prompt-attachments.ts:59-117`; Codex's M7
-/// review 25). Other structured attachments are not Burrow's and are left
-/// out of the provider prompt.
-async fn prompt_images(
+/// Inline images and normalized attachments, with the uploaded images among
+/// them read from disk (`resolveAgentPrompt`, `prompt-attachments.ts`).
+async fn prompt_parts(
     daemon: Arc<Daemon>,
     inline: Option<Vec<ImagePayload>>,
     attachments: Option<&[Value]>,
-) -> Result<Vec<Image>, String> {
-    let mut result = images(inline);
-    let uploaded: Vec<Value> = attachments
-        .into_iter()
-        .flatten()
-        .filter(|attachment| attachment["type"] == "uploaded_file" && attachment["role"] == "image")
-        .cloned()
-        .collect();
-    if uploaded.is_empty() {
-        return Ok(result);
-    }
-    let reader = daemon;
-    let read = tokio::task::spawn_blocking(move || {
-        let read = uploaded
-            .iter()
-            .map(|attachment| reader.attachments.uploaded(attachment));
-        read.collect::<Result<Vec<_>, String>>()
-    });
-    result.extend(read.await.unwrap_or_else(|error| Err(error.to_string()))?);
-    Ok(result)
+) -> Result<
+    (
+        Vec<Image>,
+        Vec<Value>,
+        crate::prompt_attachments::UploadedImages,
+    ),
+    String,
+> {
+    let attachments = crate::prompt_attachments::normalize(attachments);
+    let uploaded = crate::prompt_attachments::resolve_uploaded_images(daemon, &attachments).await?;
+    Ok((images(inline), attachments, uploaded))
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +170,8 @@ struct Create {
     client_message_id: Option<String>,
     #[serde(default)]
     images: Option<Vec<ImagePayload>>,
+    #[serde(default)]
+    attachments: Option<Vec<Value>>,
     #[serde(default)]
     idempotency_key: Option<String>,
     #[serde(default)]
@@ -687,17 +678,28 @@ async fn switch_provider(daemon: &Arc<Daemon>, request: SwitchRequest) -> Value 
     let before = provider_of();
     let queue = request.active_turn_behavior.is_some();
     let (text, id) = (&request.text, request.message_id.clone());
-    let images = match prompt_images(
+    let (inline_images, attachments, uploaded) = match prompt_parts(
         daemon.clone(),
         request.images,
         request.attachments.as_deref(),
     )
     .await
     {
-        Ok(images) => images,
+        Ok(parts) => parts,
         Err(error) => return refused(&agent_id, error),
     };
-    let sent = agents::send_switch(daemon, &agent_id, text, id, images, &switch, queue).await;
+    let sent = agents::send_switch(
+        daemon,
+        &agent_id,
+        text,
+        id,
+        inline_images,
+        attachments,
+        uploaded,
+        &switch,
+        queue,
+    )
+    .await;
     // Left out for an agent gone by now: Paseo's `agent` is optional, not
     // nullable (`messages.ts:5951`; Gemini's M7 review 16).
     let agent = daemon.read(|store| store.agent(&agent_id).cloned());
@@ -886,14 +888,14 @@ pub fn handle(
                 let agent_sender =
                     (request.source_agent_id.as_deref()).filter(|s| !s.trim().is_empty());
                 let requested = request.active_turn_behavior;
-                let images = match prompt_images(
+                let (inline_images, attachments, uploaded) = match prompt_parts(
                     daemon.clone(),
                     request.images,
                     request.attachments.as_deref(),
                 )
                 .await
                 {
-                    Ok(images) => images,
+                    Ok(parts) => parts,
                     Err(error) => {
                         let payload = json!({"requestId": request.request_id,
                             "agentId": request.agent_id, "accepted": false, "error": error});
@@ -914,7 +916,9 @@ pub fn handle(
                     wanted: None,
                     switch: None,
                     track_steer: request.track_steer == Some(true),
-                    attachments: request.attachments.as_deref(),
+                    attachments: (!attachments.is_empty()).then_some(attachments.as_slice()),
+                    uploaded_images: uploaded.images,
+                    uploaded_image_metadata: uploaded.metadata,
                 };
                 let result = match (agent_sender, request.source_name.as_deref()) {
                     (None, Some(name)) => {
@@ -923,7 +927,7 @@ pub fn handle(
                             &request.agent_id,
                             &request.text,
                             request.message_id,
-                            images,
+                            inline_images,
                             asks,
                             name,
                         )
@@ -935,7 +939,7 @@ pub fn handle(
                             &request.agent_id,
                             &request.text,
                             request.message_id,
-                            images,
+                            inline_images,
                             asks,
                             agent_sender,
                         )
@@ -1387,6 +1391,9 @@ async fn create_with_git(daemon: &Arc<Daemon>, request: Create) -> Result<AgentS
             "Working directory does not exist or is not a directory: {cwd}"
         ));
     }
+    // Reject bad uploaded images before provisioning a workspace or worktree.
+    let attachments = crate::prompt_attachments::normalize(request.attachments.as_deref());
+    crate::prompt_attachments::resolve_uploaded_images(daemon.clone(), &attachments).await?;
     let mut workspace_id = request.workspace_id.clone();
     let mut worktree = None;
     if let Some(intent) = intent {
@@ -1455,6 +1462,7 @@ async fn create_with_git(daemon: &Arc<Daemon>, request: Create) -> Result<AgentS
             initial_prompt: request.initial_prompt,
             client_message_id: request.client_message_id,
             images: images(request.images),
+            attachments: request.attachments.unwrap_or_default(),
             system_prompt: request.config.system_prompt,
             provider_options,
             env: request.env.or(request.config.env).unwrap_or_default(),

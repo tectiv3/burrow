@@ -255,11 +255,17 @@ Paseo's provisioning, worktree and project-key services.
 
 ## Prompt images
 
-Burrow records prompt images on `user_message` as `images: [{path, mimeType}]` and stores each once under
-`<home>/attachments/<sha256>.<ext>`; `file_explorer_request` `mode: "file"` serves only these and copied reply pictures (base64 JSON,
-`maxBytes`). Reply Markdown image links to PNG/JPEG/GIF/WebP (<= 8 MB) inside the workspace, temp or provider picture folders are
-copied there and repointed. There are no `file.upload`/`fs.*` handlers and no `fsEntryOps`/`workspaceFileEditing`, so `paseo-native`
-refuses attachment sends and does not render these images (see [migration-audit.md](migration-audit.md)).
+Burrow keeps prompt images in the daemon state home at `<home>/attachments/<sha256>.<ext>` and records them on every `user_message`
+timeline item (live `agent_stream` and fetched history) as Paseo's `UploadedImage[]`:
+`images: [{id, fileName, mimeType, size, path}]` (`id` `upload_<uuid>`, `fileName` `image.<subtype>`, absolute `path`). Inline
+`images` and `uploaded_file` attachments with `role: "image"` become provider image blocks; uploaded images are read from
+`<paseoHome>/uploads` (and legacy `<home>/uploads`) with Paseo's validation and error wording. Non-image attachments (`uploaded_file`,
+`text`, forge change-request/issue, `review`) are normalized per `AgentAttachmentSchema`, rendered as provider text per Paseo's
+`renderPromptAttachmentAsText`, persisted in queued messages across restarts, and kept on the user message as `attachments` for
+clients that render files. `file_explorer_request` serves a kept image at its emitted path; the Burrow home `attachments` leaf is an
+allowed readable root when it lies inside daemon state. Burrow does not write the `native-message-images` sidecar manifest. Reply
+Markdown image links to PNG/JPEG/GIF/WebP (<= 8 MB) inside the workspace, temp or provider picture folders are copied there and
+repointed. `fsEntryOps`, `workspaceFileEditing`, `fileByteWrites` and `uploadedImageAttachments` are advertised.
 
 ## Schedules
 

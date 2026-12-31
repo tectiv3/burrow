@@ -385,12 +385,16 @@ fn legacy_attachment_path(daemon: &Daemon, requested: &str) -> Option<(String, S
 // Daemon-state guard
 // ---------------------------------------------------------------------------
 
-pub(crate) fn daemon_paseo_home(daemon: &Daemon) -> PathBuf {
-    let paseo_home = daemon.config.paseo_home.clone().unwrap_or_else(|| {
+pub(crate) fn config_paseo_home(config: &crate::daemon::Config) -> PathBuf {
+    let paseo_home = config.paseo_home.clone().unwrap_or_else(|| {
         let user_home = user_home();
         crate::paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home)
     });
     lexical_normalize(&absolutize(&paseo_home))
+}
+
+pub(crate) fn daemon_paseo_home(daemon: &Daemon) -> PathBuf {
+    config_paseo_home(&daemon.config)
 }
 
 struct DaemonStateGuard {
@@ -399,10 +403,17 @@ struct DaemonStateGuard {
 }
 
 fn guard_for(daemon: &Daemon) -> DaemonStateGuard {
-    DaemonStateGuard::new(
+    let mut guard = DaemonStateGuard::new(
         daemon_paseo_home(daemon),
         daemon.config.worktrees_root.clone(),
-    )
+    );
+    // Burrow keeps prompt images under its own home, which is normally
+    // outside Paseo's; when it lies inside the daemon state it is still
+    // owner content served to clients like uploads.
+    guard
+        .readable_roots
+        .push(lexical_normalize(&absolutize(daemon.attachments.dir())));
+    guard
 }
 
 impl DaemonStateGuard {
@@ -1636,6 +1647,28 @@ mod tests {
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("notes.txt"), "ok").unwrap();
         assert!(!guard.reaches(false, &inner.to_string_lossy(), "notes.txt"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn burrow_home_attachments_are_owner_content_when_inside_daemon_home() {
+        let root = scratch("attachments-guard");
+        let paseo = root.join("paseo-home");
+        let burrow = paseo.join("burrow-home");
+        let attachments = burrow.join("attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::write(attachments.join("a.png"), b"png").unwrap();
+        let mut config = crate::Config::ephemeral();
+        config.home = Some(burrow.clone());
+        config.paseo_home = Some(paseo.clone());
+        let daemon = crate::Daemon::new(config);
+        let guard = guard_for(&daemon);
+        let paseo_text = paseo.to_string_lossy().into_owned();
+        assert!(
+            !guard.reaches(false, &paseo_text, "burrow-home/attachments/a.png"),
+            "the Burrow attachments leaf is readable like uploads"
+        );
+        assert!(guard.reaches(false, &paseo_text, "burrow-home/server-id"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

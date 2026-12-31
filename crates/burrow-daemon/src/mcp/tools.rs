@@ -1123,6 +1123,7 @@ impl Cx<'_> {
             initial_prompt: Some(prompt),
             client_message_id: Some(uuid::Uuid::new_v4().to_string()),
             images: Vec::new(),
+            attachments: Vec::new(),
             system_prompt: settings.system_prompt,
             provider_options,
             env: BTreeMap::new(),

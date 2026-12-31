@@ -31,6 +31,8 @@ pub struct CreateAgent {
     pub initial_prompt: Option<String>,
     pub client_message_id: Option<String>,
     pub images: Vec<Image>,
+    /// `AgentAttachment[]` as sent (normalized before use).
+    pub attachments: Vec<Value>,
     pub system_prompt: Option<String>,
     /// Provider-specific options from a client or a profile; stored with the
     /// agent and accepted by adapters that use them.
@@ -160,6 +162,10 @@ pub(crate) async fn create_then<R>(
         ));
     }
     let mut request = request;
+    request.attachments = crate::prompt_attachments::normalize(Some(&request.attachments));
+    let uploaded =
+        crate::prompt_attachments::resolve_uploaded_images(daemon.clone(), &request.attachments)
+            .await?;
     if let Some(mode) = request.mode_id.as_deref() {
         provider.validate_mode(mode)?;
     }
@@ -316,14 +322,25 @@ pub(crate) async fn create_then<R>(
     ensure_live(daemon, &agent_id)?;
     let made = made(&agent_id)?;
     let mut went = false;
-    if let Some(prompt) = request
+    let has_prompt = request
         .initial_prompt
         .as_deref()
-        .filter(|p| !p.trim().is_empty() || !request.images.is_empty())
-    {
+        .is_some_and(|p| !p.trim().is_empty())
+        || !request.images.is_empty()
+        || !request.attachments.is_empty();
+    if has_prompt {
+        let prompt = request.initial_prompt.as_deref().unwrap_or("");
         // Paseo 0.12: a first prompt that fails does not undo the creation;
         // the failure shows on the agent's timeline.
         went = true;
+        let asks = Asks {
+            behavior: Some("interrupt"),
+            attachments: (!request.attachments.is_empty())
+                .then_some(request.attachments.as_slice()),
+            uploaded_images: uploaded.images,
+            uploaded_image_metadata: uploaded.metadata,
+            ..Asks::default()
+        };
         if let Err(error) = send(
             daemon,
             &agent_id,
@@ -332,7 +349,7 @@ pub(crate) async fn create_then<R>(
             request.images.clone(),
             // A new agent has no turn to wait for: its first prompt starts
             // now, whoever it is from, not after the inbox's quiet window.
-            Asks::behavior(Some("interrupt")),
+            asks,
             // An agent another made hears its first prompt from it.
             request.caller_agent_id.as_deref(),
         )

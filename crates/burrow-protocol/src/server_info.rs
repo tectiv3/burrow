@@ -186,6 +186,9 @@ pub mod feature {
     /// Host password and invite policy are independent: protected mode can be
     /// turned on or off while a password is configured.
     pub const INDEPENDENT_HOST_PASSWORD: &str = "independentHostPassword";
+    /// `uploaded_file` attachments with `role: "image"` are read as vision
+    /// input rather than rendered as plain file text.
+    pub const UPLOADED_IMAGE_ATTACHMENTS: &str = "uploadedImageAttachments";
 }
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -259,6 +262,7 @@ pub const P0_FEATURES: &[&str] = &[
     // Invite access control, including independent host passwords.
     feature::DAEMON_ACCOUNTS,
     feature::INDEPENDENT_HOST_PASSWORD,
+    feature::UPLOADED_IMAGE_ATTACHMENTS,
 ];
 
 /// `server_info.currentAccount`.
@@ -479,6 +483,7 @@ mod tests {
         assert_eq!(payload["features"]["agentConfigApply"], true);
         assert_eq!(payload["features"]["daemonAccounts"], true);
         assert_eq!(payload["features"]["independentHostPassword"], true);
+        assert_eq!(payload["features"]["uploadedImageAttachments"], true);
     }
 
     #[test]

@@ -209,11 +209,14 @@ async fn prompt_images_are_kept_for_every_client() {
     let read = h.request(files[0].request()).await;
     assert_eq!(fleet::images::image_from_reply(&read), Ok(png));
 
-    std::fs::write(h.cwd.join("secret.png"), b"x").unwrap();
-    let outside = fleet::requests::read_file(&h.cwd.to_string_lossy(), "secret.png", 1024);
+    std::fs::write(home.join("secret.png"), b"x").unwrap();
+    let outside = fleet::requests::read_file(&kept.to_string_lossy(), "../secret.png", 1024);
     let refused = h.request(outside).await;
     assert!(refused["file"].is_null(), "{refused}");
-    assert!(refused["error"].is_string(), "{refused}");
+    assert_eq!(
+        refused["error"], "Access outside of workspace is not allowed",
+        "{refused}"
+    );
     h.stop().await;
     std::fs::remove_dir_all(home).unwrap();
 }

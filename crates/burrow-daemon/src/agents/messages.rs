@@ -76,6 +76,8 @@ pub(crate) async fn send_switch(
     text: &str,
     message_id: String,
     images: Vec<Image>,
+    attachments: Vec<serde_json::Value>,
+    uploaded: crate::prompt_attachments::UploadedImages,
     switch: &Switch,
     queue: bool,
 ) -> Result<Delivered, String> {
@@ -84,10 +86,20 @@ pub(crate) async fn send_switch(
         behavior: queue.then_some("queue"),
         at_admission: true,
         switch: Some(switch),
+        attachments: (!attachments.is_empty()).then_some(attachments.as_slice()),
+        uploaded_images: uploaded.images,
+        uploaded_image_metadata: uploaded.metadata,
         ..Asks::default()
     };
     let from = Sender::Person;
-    let fingerprint = fingerprint(text.trim(), &images, &from, &asks);
+    let fingerprint = fingerprint(
+        text.trim(),
+        &images,
+        &asks.uploaded_images,
+        asks.attachments.unwrap_or(&[]),
+        &from,
+        &asks,
+    );
     let one = daemon.agents.request_lock(&agent_id, &message_id);
     let _one = one.lock().await;
     match super::switch::receipt(daemon, &agent_id, &message_id) {
@@ -219,7 +231,7 @@ pub use super::receipt::Receipt;
 /// What a send asks beyond its text: the behaviour towards a running turn
 /// (`activeTurnBehavior`), the mode the agent is to be in for the turn the
 /// prompt starts or joins (`sessionMode`), and when it is answered.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Asks<'a> {
     pub behavior: Option<&'a str>,
     pub mode: Option<&'a str>,
@@ -241,8 +253,14 @@ pub struct Asks<'a> {
     pub switch: Option<&'a Switch>,
     /// Hold this steer in `waitingSteers` until a turn boundary.
     pub track_steer: bool,
-    /// Attachments as sent, for the waiting steer client can edit.
+    /// Non-image attachments as sent, for the provider prompt, timeline
+    /// and waiting steer client can edit.
     pub attachments: Option<&'a [serde_json::Value]>,
+    /// `uploaded_file` attachments with `role: "image"`, already read from
+    /// the uploads directory.
+    pub uploaded_images: Vec<Image>,
+    /// The matching `UploadedImage` metadata for those uploaded images.
+    pub uploaded_image_metadata: Vec<serde_json::Value>,
 }
 
 /// [`Asks::wanted`]: asked under the agent's queue's lock, so it may take
@@ -555,12 +573,17 @@ async fn deliver(
     text: &str,
     message_id: Option<String>,
     images: Vec<Image>,
-    asks: Asks<'_>,
+    mut asks: Asks<'_>,
     from: Sender,
 ) -> Result<Delivered, String> {
     let agent_id = resolve(daemon, key)?;
+    let normalized_attachments = crate::prompt_attachments::normalize(asks.attachments);
     // Paseo's words (`delivery.ts:1253-1255` at v0.19.1).
-    if text.trim().is_empty() && images.is_empty() {
+    if text.trim().is_empty()
+        && images.is_empty()
+        && asks.uploaded_images.is_empty()
+        && normalized_attachments.is_empty()
+    {
         return Err("Agent message is empty".into());
     }
     super::until_provider_of(daemon, &agent_id).await;
@@ -591,20 +614,39 @@ async fn deliver(
     // switch's that cannot be written refuses it, as Paseo's failed save
     // rejects it (Codex's M7 review 25).
     let switching = asks.switch.is_some();
-    let kept = if !images.is_empty() {
+    let uploaded_images = std::mem::take(&mut asks.uploaded_images);
+    let uploaded_metadata = std::mem::take(&mut asks.uploaded_image_metadata);
+    let inline_count = images.len();
+    let mut all_images = images;
+    all_images.extend(uploaded_images);
+    let kept_inline = if inline_count > 0 {
         // For tests: storing the images.
         daemon.pause("attachments-keep");
-        let (keeper, kept) = (daemon.clone(), images.clone());
-        let written = tokio::task::spawn_blocking(move || match switching {
-            true => keeper.attachments.keep_all(&kept),
-            false => Ok(keeper.attachments.keep(&kept)),
-        });
+        let (keeper, inline) = (daemon.clone(), all_images[..inline_count].to_vec());
+        let written =
+            tokio::task::spawn_blocking(move || keeper.attachments.keep_prompt(&inline, switching));
         let written = written.await.unwrap_or_else(|error| Err(error.to_string()));
         written.map_err(|error| format!("The message could not be saved: {error}"))?
     } else {
         Vec::new()
     };
-    let fingerprint = fingerprint(text.trim(), &images, &from, &asks);
+    let mut combined_attachments: Vec<serde_json::Value> = kept_inline
+        .iter()
+        .map(crate::prompt_attachments::uploaded_image_attachment)
+        .collect();
+    combined_attachments.extend(normalized_attachments.iter().cloned());
+    let rendered = crate::prompt_attachments::render_attachments(&normalized_attachments);
+    let (inline_part, uploaded_part) = all_images.split_at(inline_count);
+    let fingerprint = fingerprint(
+        text.trim(),
+        inline_part,
+        uploaded_part,
+        &normalized_attachments,
+        &from,
+        &asks,
+    );
+    let mut image_metadata = kept_inline;
+    image_metadata.extend(uploaded_metadata);
     let client_message_id = message_id.unwrap_or_else(ids::agent_id);
     let delivered = |delivery, turn_id, receipt| Delivered {
         agent_id: agent_id.clone(),
@@ -617,25 +659,31 @@ async fn deliver(
     // Kept as sent: the queue shows it so, and only the marker's body
     // drops leading whitespace (`delivery.ts:1274`, `envelope.ts:124` at
     // v0.19.1).
-    let mut body = Body::new(daemon, &from, server, &client_message_id, text);
+    let mut body = Body::new_with_parts(
+        daemon,
+        &from,
+        server,
+        &client_message_id,
+        text,
+        &rendered.before,
+        &rendered.after,
+    );
     body.fingerprint = fingerprint;
-    let body = body.with_images(&from, images, kept);
+    let held_attachments = (!combined_attachments.is_empty()).then(|| {
+        combined_attachments
+            .iter()
+            .filter_map(|attachment| attachment.as_object())
+            .map(|object| {
+                object
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    let body = body.with_images(all_images, image_metadata, combined_attachments);
     let track_steer =
         asks.track_steer && matches!(&from, Sender::Person) && requested == Some("steer");
-    let held_attachments = asks
-        .attachments
-        .filter(|list| !list.is_empty())
-        .map(|list| {
-            list.iter()
-                .filter_map(|attachment| attachment.as_object())
-                .map(|object| {
-                    object
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .collect::<Vec<_>>()
-        });
     let prompt = Prompt {
         id: client_message_id.clone(),
         // A notice leaves an archived recipient archived.
@@ -963,7 +1011,14 @@ fn not_started(outcome: Option<TurnOutcome>) -> String {
 /// with the toolchain: the number is saved with the queue, and a retry
 /// after an upgrade must still match it. Each part goes in with its length,
 /// so two sends cannot run together into one input.
-fn fingerprint(text: &str, images: &[Image], from: &Sender, asks: &Asks<'_>) -> u64 {
+fn fingerprint(
+    text: &str,
+    inline_images: &[Image],
+    uploaded_images: &[Image],
+    attachments: &[serde_json::Value],
+    from: &Sender,
+    asks: &Asks<'_>,
+) -> u64 {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     let mut part = |bytes: &[u8]| {
@@ -971,9 +1026,17 @@ fn fingerprint(text: &str, images: &[Image], from: &Sender, asks: &Asks<'_>) -> 
         hasher.update(bytes);
     };
     part(text.as_bytes());
-    for image in images {
+    for image in inline_images.iter().chain(uploaded_images) {
         part(image.mime_type.as_bytes());
         part(image.data.as_bytes());
+    }
+    if !attachments.is_empty() {
+        part(b"attachments");
+        part(
+            serde_json::Value::Array(attachments.to_vec())
+                .to_string()
+                .as_bytes(),
+        );
     }
     part(format!("{from:?}").as_bytes());
     let mode = asks.mode.filter(|mode| !mode.is_empty());
@@ -1103,7 +1166,7 @@ mod tests {
         let (daemon, agent_id) = agent_of(Arc::new(echo)).await;
         let (id, asks) = (&agent_id, Asks::default());
         for from in [Sender::Person, Sender::Agent("sender".into())] {
-            let blank = deliver(&daemon, id, " \n ", None, vec![], asks, from);
+            let blank = deliver(&daemon, id, " \n ", None, vec![], asks.clone(), from);
             let sent = blank.await.map(|d| d.delivery);
             assert_eq!(sent, Err("Agent message is empty".into()));
         }

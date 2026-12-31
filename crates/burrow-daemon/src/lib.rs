@@ -44,6 +44,7 @@ pub mod paseo_lock;
 pub mod persist;
 pub mod project_key;
 pub mod projection;
+pub mod prompt_attachments;
 pub mod push;
 mod reply_images;
 pub mod router;

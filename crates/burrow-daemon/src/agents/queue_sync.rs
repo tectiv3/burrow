@@ -22,8 +22,8 @@ pub(super) fn meta(held: bool) -> Value {
 
 /// A waiting prompt as `QueuedAgentMessagePayloadSchema` has it
 /// (`messages.ts:2299-2310`; `toQueuedAgentMessagePayload`,
-/// `session/agent-queue-source.ts:41-55`). Images are left out: Paseo names
-/// them as uploaded files with a size, which Burrow does not keep.
+/// `session/agent-queue-source.ts:41-55`). Inline images are named as
+/// `uploaded_file` attachments with `role: "image"`, as Paseo stores them.
 pub(super) fn item(waiting: &Waiting<'_, Body>) -> Value {
     let prompt = waiting.prompt;
     let message = QueuedMessage {
@@ -31,7 +31,7 @@ pub(super) fn item(waiting: &Waiting<'_, Body>) -> Value {
         seq: waiting.seq.max(1),
         enqueued_at: prompt.body.enqueued_at.clone(),
         text: prompt.body.text.clone(),
-        attachments: None,
+        attachments: (!prompt.body.attachments.is_empty()).then(|| prompt.body.attachments.clone()),
         sender: sender(&prompt.from, &prompt.body),
         held: waiting.held,
         state: match waiting.dispatching {

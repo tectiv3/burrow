@@ -46,6 +46,8 @@ pub struct UserMessageItem {
     pub message_id: Option<String>,
     pub client_message_id: Option<String>,
     pub images: Option<Vec<Value>>,
+    /// Non-image attachments as sent, kept for clients that render files.
+    pub attachments: Option<Vec<Value>>,
     pub author: Option<Value>,
     pub undelivered: Option<bool>,
 }
@@ -65,6 +67,8 @@ impl Serialize for UserMessageItem {
             #[serde(skip_serializing_if = "Option::is_none")]
             images: Option<&'a Vec<Value>>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            attachments: Option<&'a Vec<Value>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             author: Option<&'a Value>,
             #[serde(skip_serializing_if = "Option::is_none")]
             undelivered: Option<bool>,
@@ -75,6 +79,7 @@ impl Serialize for UserMessageItem {
             message_id: self.message_id.as_deref(),
             client_message_id: self.client_message_id.as_deref(),
             images: self.images.as_ref(),
+            attachments: self.attachments.as_ref(),
             author: self.author.as_ref(),
             undelivered: self.undelivered,
         }
@@ -97,6 +102,8 @@ impl<'de> Deserialize<'de> for UserMessageItem {
             #[serde(default)]
             images: Option<Vec<Value>>,
             #[serde(default)]
+            attachments: Option<Vec<Value>>,
+            #[serde(default)]
             author: Option<Value>,
             #[serde(default)]
             undelivered: Option<bool>,
@@ -114,6 +121,7 @@ impl<'de> Deserialize<'de> for UserMessageItem {
             message_id: wire.message_id,
             client_message_id: wire.client_message_id,
             images: wire.images,
+            attachments: wire.attachments,
             author: wire.author,
             undelivered: wire.undelivered,
         })

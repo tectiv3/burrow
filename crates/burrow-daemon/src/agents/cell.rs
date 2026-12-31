@@ -2260,6 +2260,7 @@ mod tests {
                 user_message: Value::Null,
                 images: Vec::new(),
                 kept: Vec::new(),
+                attachments: Vec::new(),
                 text: "text".into(),
                 names: false,
                 enqueued_at: String::new(),

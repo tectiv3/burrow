@@ -106,10 +106,15 @@ pub struct QueuedMessage {
     pub enqueued_at: String,
     /// As sent; the provider's text is made from it again at load.
     pub text: String,
-    /// The message's images, as kept in `<home>/attachments`:
-    /// `[{path, mimeType}]`.
+    /// The message's images, as kept: Paseo's `UploadedImage` metadata
+    /// (`{id, fileName, mimeType, size, path}`); older files carry
+    /// `{path, mimeType}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Value>,
+    /// Attachments as sent, inline images included as `uploaded_file`
+    /// entries with `role: "image"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Value>,
     pub sender: SavedSender,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_mode: Option<String>,
@@ -2058,6 +2063,7 @@ mod tests {
             enqueued_at: "2026-01-01T00:00:00.000Z".into(),
             text: format!("text of {id}"),
             images: vec![json!({"path": "/x/a.png", "mimeType": "image/png"})],
+            attachments: Vec::new(),
             sender: SavedSender::Notice {
                 agent_id: "child".into(),
                 event: "finished".into(),

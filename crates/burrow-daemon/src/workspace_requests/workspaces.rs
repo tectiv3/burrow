@@ -102,6 +102,8 @@ struct InitialAgent {
     #[serde(default)]
     images: Option<Vec<ImagePayload>>,
     #[serde(default)]
+    attachments: Option<Vec<Value>>,
+    #[serde(default)]
     agent_id: Option<String>,
     #[serde(default)]
     caller_agent_id: Option<String>,
@@ -203,6 +205,18 @@ pub(super) async fn create_workspace(
                 )];
             }
             None => {}
+        }
+    }
+    if let Some(agent) = &request.agent {
+        let attachments = crate::prompt_attachments::normalize(agent.attachments.as_deref());
+        if let Err(error) =
+            crate::prompt_attachments::resolve_uploaded_images(daemon.clone(), &attachments).await
+        {
+            return vec![session(
+                "workspace.create.response",
+                json!({"requestId": request_id, "workspace": null, "error": error,
+                       "setupTerminalId": null}),
+            )];
         }
     }
     let reply = Reply {
@@ -580,7 +594,8 @@ async fn create_initial_agent(
         .initial_prompt
         .as_deref()
         .is_some_and(|p| !p.trim().is_empty())
-        || input.images.as_ref().is_some_and(|i| !i.is_empty());
+        || input.images.as_ref().is_some_and(|i| !i.is_empty())
+        || input.attachments.as_ref().is_some_and(|a| !a.is_empty());
     let provider_options = input.config.merged_provider_options();
     let agent = agents::create(
         daemon,
@@ -596,6 +611,7 @@ async fn create_initial_agent(
             initial_prompt: input.initial_prompt,
             client_message_id: input.client_message_id,
             images: images(input.images),
+            attachments: input.attachments.unwrap_or_default(),
             system_prompt: input.config.system_prompt,
             provider_options,
             env: input.env.or(input.config.env).unwrap_or_default(),

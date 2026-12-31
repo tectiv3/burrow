@@ -355,7 +355,8 @@ impl Daemon {
         daemon_keypair: DaemonKeypair,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        let attachments = Attachments::new(config.home.as_deref(), &config.server_id);
+        let attachments = Attachments::new(config.home.as_deref(), &config.server_id)
+            .with_paseo_home(&crate::file_explorer::config_paseo_home(&config));
         let push_tokens = crate::push::Tokens::open(config.home.as_deref());
         let schedules = crate::schedules::Schedules::open(config.home.as_deref());
         let finish = crate::mcp::finish::Finish::open(config.home.as_deref());
