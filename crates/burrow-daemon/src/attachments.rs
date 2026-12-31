@@ -33,6 +33,10 @@ pub struct Attachments {
 const MAX_UPLOADED_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
 impl Attachments {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn new(home: Option<&Path>, server_id: &str) -> Self {
         let (dir, uploads) = match home {
             Some(home) => (home.join("attachments"), home.join("uploads")),

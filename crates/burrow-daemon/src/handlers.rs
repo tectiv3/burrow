@@ -142,7 +142,7 @@ pub fn handle(
             })
         }
         "workspace.archive.list.request" => parse(&message).and_then(|r| archive_list(daemon, r)),
-        "file_explorer_request" => parse(&message).map(|r| read_file(daemon, r)),
+        "file_explorer_request" => crate::file_explorer::handle(daemon, subs, caller, &message),
         "client_heartbeat" => parse(&message).map(|r| heartbeat(daemon, subs, r)),
         "register_push_token" => parse(&message).map(|r| register_push(daemon, subs, r)),
         "push.unregister.request" => parse(&message).map(|r| unregister_push(daemon, r)),
@@ -1200,43 +1200,6 @@ fn unregister_push(daemon: &Daemon, request: PushUnregister) -> Vec<Value> {
 struct ReleaseRequest {
     request_id: String,
     subscription_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FileExplorerRequest {
-    request_id: String,
-    cwd: String,
-    #[serde(default)]
-    path: Option<String>,
-    mode: String,
-    #[serde(default)]
-    max_bytes: Option<u64>,
-}
-
-/// `file_explorer_request`, for the prompt images Burrow keeps and
-/// nothing else; see [`crate::attachments`]. The image always comes back
-/// base64 in the JSON reply, which Paseo's clients read whether or not
-/// they offered to take binary frames.
-fn read_file(daemon: &Daemon, request: FileExplorerRequest) -> Vec<Value> {
-    let path = request.path.unwrap_or_else(|| ".".into());
-    let read = match request.mode.as_str() {
-        "file" => daemon
-            .attachments
-            .read(&request.cwd, &path, request.max_bytes),
-        _ => Err("Burrow lists no directories".into()),
-    };
-    let (file, error) = match read {
-        Ok(file) => (file, Value::Null),
-        Err(error) => (Value::Null, error.into()),
-    };
-    vec![session(
-        "file_explorer_response",
-        json!({
-            "cwd": request.cwd, "path": path, "mode": request.mode, "directory": null,
-            "file": file, "error": error, "requestId": request.request_id,
-        }),
-    )]
 }
 
 fn release(daemon: &Daemon, subs: &mut Subscriptions, request: ReleaseRequest) -> Vec<Value> {

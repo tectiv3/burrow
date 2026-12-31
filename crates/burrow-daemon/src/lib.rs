@@ -27,6 +27,7 @@ pub mod daemon_config;
 pub mod daemon_requests;
 pub mod device_auth;
 pub mod discovery;
+pub mod file_explorer;
 pub mod find;
 pub mod git;
 pub mod handlers;
