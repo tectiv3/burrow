@@ -138,7 +138,7 @@ interrupts where the provider cannot join. Run over ssh from another host, `burr
 agent to name and sends as a person: an agent reaching another host does better with the
 `send_agent_prompt` tool, which goes through Reef as its own. Agents sending
 through the `send_agent_prompt` tool get the same: their receipt says what the prompt will do, and
-finish notices follow Paseo 0.19.1's rule: the agent is told how the other agent's turn ends,
+finish notices follow Paseo's rule: the agent is told how the other agent's turn ends,
 the newest prompt's subscription taking over once that prompt goes to it, and while the other
 agent has more work pending it is followed until it settles. A queue
 holds up to 100 prompts, saved across restarts; archiving the agent drops them.

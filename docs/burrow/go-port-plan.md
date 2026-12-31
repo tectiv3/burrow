@@ -182,12 +182,10 @@ error shapes). Do not keep two overlapping hand-written copies of Paseo types; w
 `burrow-protocol` currently mirrors a schema type, the generated type replaces it and
 a thin wrapper carries only Burrow's extra fields.
 
-Unsettled tension to resolve at M1: `docs/burrow/compatibility.md:32` and `:406` declare
-the compatibility target for Burrow 0.3.0 as Paseo 0.19.1, while the sidecar pins
-0.23.0 and `docs/burrow/install.md:131` cites 0.19.1's rules. The parity captures are
-from 0.22.4. Decide which version the Go daemon targets (the 0.23.0 schema with
-Burrow's 0.19.1 behavior deltas, or a 0.19.1 pin) before generating Go types, because
-the answer changes which fields are required and which variants exist.
+Protocol target: the latest Paseo fork HEAD (`../paseo`, `packages/protocol` 0.23.x) as
+recorded in `docs/burrow/compatibility.md`; the sidecar pins 0.23.0 and the parity captures
+are from 0.22.4. Generate Go types from the 0.23.0 schema; keep the 0.22.4 captures as
+validation fixtures.
 
 Serde semantics that `encoding/json` does not give you, and so are explicit work in
 M1: internally tagged enums (`#[serde(tag = "kind", rename_all = "kebab-case")]`),
@@ -240,7 +238,7 @@ gate is trusted, because a failing Rust oracle makes a Go mismatch unreadable.
 | regexp RE2 gap | No backreferences or lookaround; schema patterns could use them | Checked now: none in `schema.json`; hand-written patterns in `check.rs` are RE2-legal; re-check on every schema bump. |
 | MCP SDK maturity | Go MCP SDK is younger than rmcp; tool surface may lack features Burrow uses | M0 spike against the real MCP endpoints; fallback is a small hand-written JSON-RPC handler over `net/http`. |
 | Reef TLS peer | Reef's client may require ML-DSA-87 (like `:389`) or the kx list | Check in Crusteo before choosing A; option B fallback; option choice recorded as an open decision. |
-| 0.19.1 vs 0.23.0 protocol divergence | Docs target 0.19.1, sidecar pins 0.23.0, captures are 0.22.4 | Settle target at M1 before codegen; keep captures in sync with the chosen version. |
+| Paseo fork protocol drift | Docs and sidecar target current fork (0.23.x); captures are 0.22.4 | Refresh captures to the chosen 0.23.x target; regenerate the sidecar when the fork moves. |
 | 300-package lockfile shrinks, new Go dependency risk | Fewer deps but new ones (x/vt, MCP SDK, uTLS/circl if B, urfave/cli) | Each new dep gets an M0 or milestone spike and a documented reason; stdlib first. |
 | Licensing and attribution | Port is a derivative of Apache-2.0 code with Paseo notices | Keep `LICENSE`, `NOTICE`, file notices; record provenance in the new files' headers. |
 | Losing test coverage in the rewrite | No test-parity assumption; Rust tests encode hard-won behavior (inbox, receipts, queue sync, TLS) | Port tests alongside code, or replace with differential cases from the oracle; do not delete a Rust behavior without a fixture that pins it. |
@@ -251,8 +249,8 @@ gate is trusted, because a failing Rust oracle makes a Go mismatch unreadable.
    Answer changes the headline from 11.6 to 13.6 agent-weeks.
 2. TLS option A (ECDSA P-256 identity, one-time pin re-paste) or B (circl + non-stdlib
    stack, keep ML-DSA-87)? Recommendation A, after the Reef check.
-3. Protocol target version: 0.23.0 (sidecar pin) or 0.19.1 (`docs/burrow/compatibility.md`
-   target), and how the 0.22.4 captures are updated.
+3. Protocol target version: latest Paseo fork protocol (0.23.x, sidecar pin 0.23.0; see
+   `docs/burrow/compatibility.md`), and how the 0.22.4 captures are updated.
 4. Keep the Rust tree buildable during the transition (so alternating runs and rollback
    stay possible), or freeze it after the last green baseline?
 5. Does the Go `burrow` replace the nix package `burrow` at cutover, or coexist as a

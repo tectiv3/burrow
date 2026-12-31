@@ -1,9 +1,9 @@
 # Burrow
 
 `burrow` is the standalone Burrow daemon, extracted from Crusteo. It runs coding agents on
-one host and speaks the Paseo daemon WebSocket protocol, version 1. Because the protocol is
-unchanged, the Paseo apps and CLI, Crusteo and Reef connect to it the way they connect to
-Paseo's daemon.
+one host and speaks the Paseo daemon WebSocket protocol, version 1 against the current Paseo
+fork HEAD (`../paseo`, `packages/protocol` 0.23.x) for the `paseo-native` client. This is
+latest-only: no backward compatibility with older Paseo versions, Crusteo or Reef.
 
 It runs next to Paseo's daemon until it has proved as good or better. It uses its own port
 (`127.0.0.1:6797`; Paseo uses 6767) and its own state folder (`$BURROW_HOME`, else
@@ -14,8 +14,8 @@ It runs next to Paseo's daemon until it has proved as good or better. It uses it
 |---|---|
 | [install.md](install.md) | Download, run as a service, upgrade, roll back; replacing Paseo on a host |
 | [design.md](design.md) | Architecture, reasons, provider adapters, testing, roadmap, risks, open questions |
-| [compatibility.md](compatibility.md) | Burrow and Paseo in each direction (Paseo's CLI and app on Burrow, crusteo on Paseo, moving state over), the versions checked and how; 0.12 and 0.13 changes; open incompatibilities |
-| [protocol-inventory.md](protocol-inventory.md) | Every protocol v1 message with Crusteo usage, priority tier and status; Paseo's on-disk state |
+| [compatibility.md](compatibility.md) | Latest-only provider and subsystem compatibility notes for `paseo-native` against the current Paseo fork protocol |
+| [migration-audit.md](migration-audit.md) | Current `paseo-native` client-visible parity audit and gap list |
 
 ## Status: runs Claude, Codex, pi, Antigravity, Cursor, OpenCode and Gemini agents
 
@@ -97,8 +97,8 @@ The smoke test ran in WSL on Claude Code 2.1.303 with Haiku 4.5:
 - an interrupted turn;
 - a daemon restart, then a resumed turn that remembered the conversation.
 
-The same scenario through Paseo 0.12.0 and 0.11.4 gave the same conversation
-([compatibility.md](compatibility.md)).
+The same scenario was also compared against early Paseo daemons during initial development;
+current client-visible gaps are tracked in [migration-audit.md](migration-audit.md).
 
 The Codex smoke test ran in WSL on codex-cli 0.162.1 with GPT-6-Luna at low effort: a plain
 turn, a command approved through a permission prompt (it wrote its file), an interrupted turn,

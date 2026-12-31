@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs Paseo's own CLI against a Burrow and prints one line per command:
-# whether it worked, as docs/burrow/compatibility.md records it.
+# whether it worked.
 #
 #   scripts/paseo-cli-compat.sh <paseo-cli> <host:port> <git repo dir>
 #
@@ -12,8 +12,8 @@
 #
 # and a Paseo CLI installed on its own, e.g.
 #
-#   npm install --prefix /tmp/paseo-cli-0.13.2 @getpaseo/cli@0.13.2
-#   scripts/paseo-cli-compat.sh /tmp/paseo-cli-0.13.2/node_modules/.bin/paseo \
+#   npm install --prefix /tmp/paseo-cli-0.23.0 @getpaseo/cli@0.23.0
+#   scripts/paseo-cli-compat.sh /tmp/paseo-cli-0.23.0/node_modules/.bin/paseo \
 #     127.0.0.1:6801 /tmp/compat-repo
 #
 # The repo needs a commit; a paseo.json with worktree.setup commands makes the

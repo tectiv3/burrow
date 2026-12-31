@@ -12,7 +12,8 @@
 //! This crate holds the parts of the protocol that are rules rather than
 //! data (reply naming, close codes, error codes) and typed payloads for the
 //! messages Burrow produces. Everything else stays `serde_json::Value`
-//! until a phase needs it typed. See `docs/protocol-inventory.md`.
+//! until a phase needs it typed. See `docs/burrow/migration-audit.md` and the generated
+//! `crates/paseo-protocol` sidecar.
 
 #![forbid(unsafe_code)]
 

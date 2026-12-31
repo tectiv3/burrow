@@ -4,7 +4,7 @@ Burrow is a standalone per-host daemon, extracted from Crusteo. In the wider Cru
 system it is one piece of three:
 
 1. **Burrow** (`crates/burrow-*`): runs coding agents and terminals on one host and speaks
-   Paseo daemon protocol v1 ([protocol-inventory.md](protocol-inventory.md)).
+   Paseo daemon protocol v1 ([compatibility.md](compatibility.md)).
 2. **Reef** (a separate component in the Crusteo repository): connects to many daemons
    through Crusteo's `paseo-client` and `fleet` crates, and streams a compact protocol to
    phones.
@@ -381,7 +381,7 @@ from Paseo's 7,177-line adapter.
    - A Node script validates each frame with Paseo's own
      `WSOutboundMessageSchema.safeParse` from `@getpaseo/protocol`.
    - Paseo's schemas then serve as the conformance suite.
-4. **Record and replay against real Paseo (done for the agent path; see compatibility.md).**
+4. **Record and replay against real Paseo (done for the agent path).**
    - Run a throwaway Paseo daemon with its own `PASEO_HOME` on a spare loopback port. Never use
      the team's daemons.
    - Run the same scripted session against it and against Burrow, using `paseo-client` and a
@@ -464,8 +464,8 @@ on it, so the dependency runs one way. The other Burrow crates depend only on ea
    archive, refresh, delete, attention, permissions, questions and restarts.
    - Still to do: the schema oracle.
 2. **Done:** the Claude adapter, with permissions, questions, plans, steer, interrupt and resume.
-   It was verified against Claude Code 2.1.303 and diffed against Paseo 0.12.0 and 0.11.4
-   ([compatibility.md](compatibility.md)).
+   It was verified against Claude Code 2.1.303 and Paseo's current adapter mapping
+   ([compatibility.md](compatibility.md#claude)).
 3. **Done:** the providers snapshot and mode, model and thinking changes.
    - Still to do: `list_commands_request` content (the slash commands Claude reports in its
      `init` frame).

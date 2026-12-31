@@ -30,7 +30,7 @@ the attribution in `NOTICE`, `LICENSE`, or source-file notices.
 - `crates/paseo-client`: Paseo protocol client used for compatibility and
   tests.
 - `crates/term`: terminal emulation shared with the daemon.
-- `docs/burrow/`: design, install, compatibility and protocol inventory docs.
+- `docs/burrow/`: design, install, compatibility, migration audit and go-port plan docs.
 - `docs/protocol/`: protocol notes and captures.
 - `docs/reef/search.md`: Reef search protocol notes.
 - `packaging/burrow/`: systemd units, launchd plist and macOS upgrade script.
@@ -45,8 +45,8 @@ the attribution in `NOTICE`, `LICENSE`, or source-file notices.
 - `docs/burrow/README.md`: daemon status, flags and tests.
 - `docs/burrow/install.md`: installing, running as a service, upgrading.
 - `docs/burrow/design.md`: architecture and roadmap.
-- `docs/burrow/compatibility.md`: compatibility with Paseo clients and servers.
-- `docs/burrow/protocol-inventory.md`: protocol v1 message inventory.
+- `docs/burrow/compatibility.md`: latest Paseo fork protocol compatibility notes for `paseo-native` (providers, imports, queue, workspaces, MCP).
+- `docs/burrow/migration-audit.md`: current client-visible parity audit and gap list.
 
 ## Build and test
 
